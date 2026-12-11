@@ -1,4 +1,7 @@
 import * as crypto from 'node:crypto'
+import { execFile } from 'node:child_process'
+import * as fs from 'node:fs'
+import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import type { OrcaWorkerApi } from 'orca/worker'
 
@@ -714,31 +717,113 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+type CliResult = { ok: boolean; result?: any; error?: { code?: string; message?: string } }
+type CliRunner = (args: string[]) => Promise<CliResult>
+
+async function runOrcaCli(args: string[]): Promise<CliResult> {
+  const candidates = process.platform === 'darwin'
+    ? [process.env.ORCA_CLI_COMMAND, 'orca', '/opt/homebrew/bin/orca', '/usr/local/bin/orca']
+    : [process.env.ORCA_CLI_COMMAND, 'orca-ide']
+    .filter((value): value is string => Boolean(value))
+  for (const executable of candidates) {
+    if (executable.includes('/') && !fs.existsSync(executable)) continue
+    try {
+      const { stdout } = await promisify(execFile)(executable, [...args, '--json'], {
+        timeout: 30_000, maxBuffer: 8 * 1024 * 1024
+      })
+      return JSON.parse(stdout) as CliResult
+    } catch (error) {
+      const failure = error as Error & { code?: string; stdout?: string }
+      if (failure.code === 'ENOENT') continue
+      if (failure.stdout) {
+        try { return JSON.parse(failure.stdout) as CliResult } catch { /* report original error */ }
+      }
+      throw new Error('Orca CLI failed: ' + failure.message)
+    }
+  }
+  throw new Error('Orca CLI was not found in the plugin worker environment')
+}
+
+export async function findRemoteEnvironment(workspaceId: string, run: CliRunner = runOrcaCli): Promise<string> {
+  const listing = await run(['environment', 'list'])
+  if (!listing.ok || !Array.isArray(listing.result?.environments)) {
+    throw new Error(listing.error?.message || 'Could not list Orca environments')
+  }
+  const matches = new Map<string, string>()
+  for (const environment of listing.result.environments) {
+    const result = await run(['worktree', 'show', '--environment', environment.id, '--worktree', 'id:' + workspaceId])
+    if (!result.ok) {
+      if (result.error?.code === 'selector_not_found') continue
+      throw new Error('Could not inspect Orca environment ' + (environment.name || environment.id) + ': ' + (result.error?.message || 'unknown error'))
+    }
+    if (result.result?.worktree?.id === workspaceId) {
+      matches.set(environment.runtimeId || environment.id, environment.id)
+    }
+  }
+  if (matches.size !== 1) {
+    throw new Error(matches.size ? 'Workspace exists in multiple Orca environments' : 'Workspace was not found in any paired Orca environment')
+  }
+  return [...matches.values()][0]
+}
+
 export class RemoteWorkspaceBridge {
   private readonly orca: OrcaWorkerApi
   private terminalByWorkspace = new Map<string, string>()
   private queue: Promise<unknown> = Promise.resolve()
+  private cliTerminals = new Map<string, string>()
+  private readonly runCli: CliRunner
 
-  constructor(orca: OrcaWorkerApi) {
+  constructor(orca: OrcaWorkerApi, runCli: CliRunner = runOrcaCli) {
     this.orca = orca
+    this.runCli = runCli
+  }
+
+  private async terminalCall(method: 'terminal.read' | 'terminal.sendText' | 'terminal.close', params: any): Promise<any> {
+    const environment = this.cliTerminals.get(params.terminalId)
+    if (!environment) return this.orca.host.call(method, params)
+    const args = ['terminal', method === 'terminal.sendText' ? 'send' : method.slice('terminal.'.length),
+      '--environment', environment, '--terminal', params.terminalId]
+    // Uncursored CLI reads cap previews at 32 KiB, which truncates PDF chunks.
+    if (method === 'terminal.read') args.push('--cursor', '0', '--limit', '2000')
+    if (method === 'terminal.sendText') {
+      args.push('--text', params.text)
+      if (params.enter) args.push('--enter')
+    }
+    const result = await this.runCli(args)
+    if (!result.ok) throw new Error(result.error?.message || 'Orca CLI ' + method + ' failed')
+    if (method === 'terminal.read') return { lines: result.result?.terminal?.tail || [] }
+    return result.result
   }
 
   private async ensureTerminal(workspaceId: string): Promise<string> {
     const existing = this.terminalByWorkspace.get(workspaceId)
     if (existing) {
       try {
-        await this.orca.host.call('terminal.read', { terminalId: existing, maxLines: 5 })
+        await this.terminalCall('terminal.read', { terminalId: existing, maxLines: 5 })
         return existing
       } catch {
         this.terminalByWorkspace.delete(workspaceId)
       }
     }
 
-    const created = await this.orca.host.call('terminal.create', {
-      workspaceId,
-      title: 'TeX Studio Remote Helper'
-    })
-    const terminalId = created.terminalId
+    let terminalId: string
+    try {
+      const created = await this.orca.host.call('terminal.create', {
+        workspaceId,
+        title: 'TeX Studio Remote Helper'
+      })
+      terminalId = created.terminalId
+    } catch (error) {
+      if (!String(error).includes('no workspace has this id')) throw error
+      const environment = await findRemoteEnvironment(workspaceId, this.runCli)
+      const created = await this.runCli(['terminal', 'create', '--environment', environment,
+        '--worktree', 'id:' + workspaceId, '--title', 'TeX Studio Remote Helper'])
+      if (!created.ok || !created.result?.terminal?.handle) {
+        throw new Error(created.error?.message || 'Could not create paired workspace terminal')
+      }
+      terminalId = created.result.terminal.handle
+      this.cliTerminals.set(terminalId, environment)
+    }
     this.terminalByWorkspace.set(workspaceId, terminalId)
 
     // 1. Wait until the remote shell is actually ready to run commands.
@@ -751,14 +836,14 @@ export class RemoteWorkspaceBridge {
     while (Date.now() < shellDeadline) {
       if (Date.now() - lastProbe >= 650) {
         lastProbe = Date.now()
-        await this.orca.host.call('terminal.sendText', {
+        await this.terminalCall('terminal.sendText', {
           terminalId,
           text: `printf 'TS_SHELL_%s_UP\\n' '${shellTok}'`,
           enter: true
         })
       }
       await sleep(140)
-      const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 60 })
+      const read = await this.terminalCall('terminal.read', { terminalId, maxLines: 60 })
       const joined = stripAnsi((read.lines || []).join('\n'))
       if (joined.includes(shellReadyOut)) {
         shellReady = true
@@ -772,7 +857,7 @@ export class RemoteWorkspaceBridge {
     // 2. Upload gzip-compressed helper in small ~1.8 KB chunks so PTY buffers never truncate
     const gzB64 = zlib.gzipSync(Buffer.from(REMOTE_HELPER_PY, 'utf8')).toString('base64')
     const chunkChars = 1800
-    await this.orca.host.call('terminal.sendText', {
+    await this.terminalCall('terminal.sendText', {
       terminalId,
       text: `rm -f ${HELPER_B64_PATH} ${HELPER_PATH}`,
       enter: true
@@ -789,7 +874,7 @@ export class RemoteWorkspaceBridge {
         `__TS_P__`,
         `printf 'TS_UP_%s_OK\\n' '${stepTok}'`
       ].join('\n')
-      await this.orca.host.call('terminal.sendText', {
+      await this.terminalCall('terminal.sendText', {
         terminalId,
         text: cmd,
         enter: true
@@ -798,7 +883,7 @@ export class RemoteWorkspaceBridge {
       let stepOk = false
       while (Date.now() < stepDeadline) {
         await sleep(70)
-        const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 60 })
+        const read = await this.terminalCall('terminal.read', { terminalId, maxLines: 60 })
         const joined = stripAnsi((read.lines || []).join('\n'))
         if (joined.includes(stepOut)) {
           stepOk = true
@@ -817,7 +902,7 @@ export class RemoteWorkspaceBridge {
       `python3 -c "import base64,gzip,pathlib; pathlib.Path('${HELPER_PATH}').write_bytes(gzip.decompress(base64.b64decode(''.join(pathlib.Path('${HELPER_B64_PATH}').read_text().split()))))" && rm -f ${HELPER_B64_PATH} && printf 'TS_BOOT_%s_OK\\n' '${bootTok}'`
     ].join('\n')
 
-    await this.orca.host.call('terminal.sendText', {
+    await this.terminalCall('terminal.sendText', {
       terminalId,
       text: decodeCmd,
       enter: true
@@ -826,7 +911,7 @@ export class RemoteWorkspaceBridge {
     const deadline = Date.now() + 15_000
     while (Date.now() < deadline) {
       await sleep(100)
-      const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 60 })
+      const read = await this.terminalCall('terminal.read', { terminalId, maxLines: 60 })
       const joined = stripAnsi((read.lines || []).join('\n'))
       if (joined.includes(bootOut)) {
         return terminalId
@@ -859,7 +944,7 @@ export class RemoteWorkspaceBridge {
       } else {
         // Large payload (e.g. saving a long .tex file or live overlay): stage in 1.8 KB chunks
         const reqFile = `/tmp/orca-ts-req-${reqId}.b64`
-        await this.orca.host.call('terminal.sendText', {
+        await this.terminalCall('terminal.sendText', {
           terminalId,
           text: `rm -f ${reqFile}`,
           enter: true
@@ -869,7 +954,7 @@ export class RemoteWorkspaceBridge {
           const part = wrapLines(rawB64.slice(offset, offset + 1800), 72)
           const stTok = crypto.randomBytes(3).toString('hex')
           const stOut = `TS_RC_${stTok}_OK`
-          await this.orca.host.call('terminal.sendText', {
+          await this.terminalCall('terminal.sendText', {
             terminalId,
             text: `cat <<'__TS_RC__' >> ${reqFile}\n${part}\n__TS_RC__\nprintf 'TS_RC_%s_OK\\n' '${stTok}'`,
             enter: true
@@ -878,7 +963,7 @@ export class RemoteWorkspaceBridge {
           let ok = false
           while (Date.now() < stepDl) {
             await sleep(60)
-            const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 40 })
+            const read = await this.terminalCall('terminal.read', { terminalId, maxLines: 40 })
             if (stripAnsi((read.lines || []).join('\n')).includes(stOut)) {
               ok = true
               break
@@ -889,7 +974,7 @@ export class RemoteWorkspaceBridge {
         cmd = `python3 ${HELPER_PATH} ${reqId} < ${reqFile} && rm -f ${reqFile}`
       }
 
-      await this.orca.host.call('terminal.sendText', {
+      await this.terminalCall('terminal.sendText', {
         terminalId,
         text: cmd,
         enter: true
@@ -900,7 +985,7 @@ export class RemoteWorkspaceBridge {
       while (Date.now() < deadline) {
         await sleep(pollMs)
         pollMs = Math.min(260, pollMs + 25)
-        const read = await this.orca.host.call('terminal.read', {
+        const read = await this.terminalCall('terminal.read', {
           terminalId,
           maxLines: 2000
         })
@@ -935,7 +1020,7 @@ export class RemoteWorkspaceBridge {
     this.terminalByWorkspace.clear()
     for (const terminalId of entries) {
       try {
-        await this.orca.host.call('terminal.close', { terminalId })
+        await this.terminalCall('terminal.close', { terminalId })
       } catch {
         // ignore
       }

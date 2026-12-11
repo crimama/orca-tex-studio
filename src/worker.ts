@@ -39,7 +39,7 @@ import {
 } from './texnote'
 import { buildTexDocumentTree } from './tree'
 
-const PLUGIN_VERSION = '0.2.4'
+const PLUGIN_VERSION = '0.2.5'
 const LOCAL_PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, safely under 1 MiB RPC cap
 
 type ActiveSelection = {
@@ -286,7 +286,7 @@ async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
           w.id === ctxId ||
           w.id.endsWith(ctxId) ||
           ctxId.endsWith(w.id) ||
-          (w.id.split('::')[0] && w.id.split('::')[0] === ctxId.split('::')[0])
+          (!ctxId.includes('::') && w.id.split('::')[0] === ctxId)
       )
       if (!alreadyListed) {
         const extractedPath = extractPathFromWorkspaceId(ctxId) || ''
@@ -317,7 +317,7 @@ async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
         allWorkspaces.find((w) => {
           const left = w.id.split('::')[0]
           const ctxLeft = ctxId.split('::')[0]
-          return Boolean(left && left === ctxLeft)
+          return Boolean(!ctxId.includes('::') && left && left === ctxLeft)
         })
     }
 

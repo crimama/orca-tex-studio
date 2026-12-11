@@ -4,10 +4,63 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { detectEngine, parseLatexDiagnostics, resolveTexBinary } from './compiler'
-import { REMOTE_HELPER_PY } from './remote'
+import { findRemoteEnvironment, REMOTE_HELPER_PY, RemoteWorkspaceBridge } from './remote'
 import { formatNotesForAi, getNotesPaths, readNotes, writeNotes } from './texnote'
 import { buildTexDocumentTree, detectBuildScripts, selectBuildScriptForTarget } from './tree'
 import * as main from './worker'
+
+test('paired environment selection rejects missing, ambiguous and unreachable workspaces', async () => {
+  const workspaceId = 'repo::/remote/project'
+  const run = (ids: string[], hits: string[], failing?: string) => async (args: string[]) => {
+    if (args[0] === 'environment') {
+      return { ok: true, result: { environments: ids.map((id) => ({ id, runtimeId: id })) } }
+    }
+    const environment = args[args.indexOf('--environment') + 1]
+    if (environment === failing) return { ok: false, error: { code: 'unavailable', message: 'offline' } }
+    if (hits.includes(environment)) return { ok: true, result: { worktree: { id: workspaceId } } }
+    return { ok: false, error: { code: 'selector_not_found' } }
+  }
+  assert.equal(await findRemoteEnvironment(workspaceId, run(['a', 'b'], ['b'])), 'b')
+  await assert.rejects(() => findRemoteEnvironment(workspaceId, run(['a'], [])), /not found/)
+  await assert.rejects(() => findRemoteEnvironment(workspaceId, run(['a', 'b'], ['a', 'b'])), /multiple/)
+  await assert.rejects(() => findRemoteEnvironment(workspaceId, run(['a', 'b'], ['a'], 'b')), /offline/)
+})
+
+test('remote bridge uses paired CLI when host cannot resolve workspace', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-paired-'))
+  const workspaceId = 'repo::' + tmpDir
+  const shell = spawn('bash', [], { cwd: tmpDir, stdio: ['pipe', 'pipe', 'pipe'] })
+  let output = ''
+  shell.stdout?.on('data', (data: Buffer) => { output += data.toString() })
+  shell.stderr?.on('data', (data: Buffer) => { output += data.toString() })
+  const calls: string[][] = []
+  const run = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'environment') return { ok: true, result: { environments: [{ id: 'paired', runtimeId: 'remote' }] } }
+    if (args[0] === 'worktree') return { ok: true, result: { worktree: { id: workspaceId } } }
+    if (args[1] === 'create') return { ok: true, result: { terminal: { handle: 'term-paired' } } }
+    if (args[1] === 'send') {
+      const value = args[args.indexOf('--text') + 1]
+      shell.stdin?.write(value + (args.includes('--enter') ? '\n' : ''))
+      return { ok: true }
+    }
+    if (args[1] === 'read') return { ok: true, result: { terminal: { tail: output.split('\n') } } }
+    if (args[1] === 'close') { shell.stdin?.end(); return { ok: true } }
+    throw new Error('Unexpected CLI call')
+  }
+  const host = { call: async () => { throw new Error('no workspace has this id') } }
+  const bridge = new RemoteWorkspaceBridge({ host } as any, run)
+  try {
+    const result = await bridge.call<{ path: string }>(workspaceId, 'pwd', {})
+    assert.equal(result.path, tmpDir)
+    assert.ok(calls.some((args) => args[1] === 'create' && args.includes('paired')))
+    assert.ok(calls.some((args) => args[1] === 'read' && args.includes('--cursor')))
+  } finally {
+    await bridge.dispose()
+    shell.kill('SIGKILL')
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
 
 test('detectEngine chooses lualatex for kotex/fontspec, included preambles, and Korean text', () => {
   assert.equal(detectEngine('\\documentclass{article}\n\\usepackage{kotex}\n', 'auto'), 'lualatex')
