@@ -664,3 +664,119 @@ test('tex.matchDocument does not false-match FINECap boilerplate and switches to
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('synthesizes paired remote workspace from readContext when workspace.list only lists local Mac workspace', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-ctx-synth-'))
+  const macDir = path.join(tmpDir, 'mac-home')
+  const linuxFsad = path.join(tmpDir, 'linux-fsad')
+  const taseDir = path.join(linuxFsad, 'PaperWorks', 'TASE-2027')
+  const bashProcs: Array<ReturnType<typeof spawn>> = []
+  try {
+    await fs.mkdir(macDir, { recursive: true })
+    await fs.mkdir(taseDir, { recursive: true })
+    const mainKoText = '\\documentclass[journal]{IEEEtran}\n\\begin{document}\nScopeAD Korean\n\\end{document}\n'
+    await fs.writeFile(path.join(taseDir, 'main_ko.tex'), mainKoText, 'utf8')
+
+    // Use a synthetic workspaceId whose ::path points to linuxFsad, while workspace.list ONLY returns MAC-hun!
+    const pairedWsId = `4301fbbf-3d89-4d63-8cd6-9b7a8444a1ab::${linuxFsad}`
+    let termBuf = ''
+    const host = mockHost({
+      results: {
+        'workspace.readContext': {
+          workspaceId: pairedWsId,
+          branch: 'main',
+          displayName: 'FSAD-TTA',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: `bdb8a22f-b33b-4e36-bc96-b9ec75d79acd::${macDir}`,
+              kind: 'folder',
+              name: 'MAC-hun',
+              path: macDir,
+              branch: '',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'terminal.list': { terminals: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'terminal.create': () => {
+          const p = spawn('bash', [], { cwd: linuxFsad, stdio: ['pipe', 'pipe', 'pipe'] })
+          p.stdout?.on('data', (d: Buffer) => {
+            termBuf += d.toString('utf8')
+          })
+          p.stderr?.on('data', (d: Buffer) => {
+            termBuf += d.toString('utf8')
+          })
+          bashProcs.push(p)
+          return { terminalId: `term-synth-${bashProcs.length}` }
+        },
+        'terminal.sendText': (params: unknown) => {
+          const p = params as { text: string; enter?: boolean }
+          const input = p.text + (p.enter ? '\n' : '')
+          termBuf += input
+          bashProcs[bashProcs.length - 1]?.stdin?.write(input)
+          return { accepted: true }
+        },
+        'terminal.read': (params: unknown) => {
+          const p = params as { maxLines?: number }
+          const lines = termBuf.split('\n')
+          return { lines: lines.slice(-(p.maxLines || 2000)), truncated: false }
+        },
+        'terminal.close': () => {
+          for (const p of bashProcs) {
+            try {
+              p.stdin?.end()
+              p.kill('SIGKILL')
+            } catch {
+              // ignore
+            }
+          }
+          return { closed: true }
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    try {
+      const st = (await worker.request('state.get', { rescan: true })) as {
+        workspaceId: string
+        workspaceName: string
+        workspacePath: string
+        projects: Array<{ projectDir: string }>
+      }
+      assert.equal(st.workspaceId, pairedWsId)
+      assert.equal(st.workspaceName, 'FSAD-TTA')
+      assert.equal(st.workspacePath, linuxFsad)
+      assert.equal(st.projects.length, 1)
+
+      const matched = (await worker.request('tex.matchDocument', { text: mainKoText })) as {
+        matched: boolean
+        projectDir: string
+        relFile: string
+        target: string
+      }
+      assert.equal(matched.matched, true)
+      assert.equal(matched.projectDir, taseDir)
+      assert.equal(matched.relFile, 'main_ko.tex')
+      assert.equal(matched.target, 'main_ko.tex')
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    for (const p of bashProcs) {
+      try {
+        p.stdin?.end()
+        if (!p.killed) p.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})

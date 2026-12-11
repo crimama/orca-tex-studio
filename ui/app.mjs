@@ -1809,7 +1809,7 @@ async function boot() {
       renderTreeUI()
       const diagText =
         matchDiag ||
-        `v0.2.3 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
+        `v0.2.4 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
       refs.logPre.textContent = diagText
       refs.pdfScroll.innerHTML = ''
       const box = document.createElement('div')
@@ -1818,7 +1818,7 @@ async function boot() {
       box.style.textAlign = 'left'
       box.style.maxWidth = '560px'
       box.innerHTML = `
-        <strong style="color:var(--ts-fg);">TeX Studio v0.2.3 — Could not auto-match this .tex file</strong>
+        <strong style="color:var(--ts-fg);">TeX Studio v0.2.4 — Could not auto-match this .tex file</strong>
         <div style="font-size:11.5px;">Select the Workspace and Project in the top bar, or copy these diagnostics:</div>
         <pre id="unmatched-diag" style="font-family:var(--ts-font-mono);font-size:10.5px;background:var(--ts-card);border:1px solid var(--ts-border);border-radius:6px;padding:8px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;"></pre>
         <div><button id="btn-copy-diag" class="ts-btn sm primary">Copy Diagnostics</button></div>

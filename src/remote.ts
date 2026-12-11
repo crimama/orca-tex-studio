@@ -650,7 +650,11 @@ def op_write_target(req):
     write_saved_target(req["projectDir"], req["target"])
     return {"ok": True}
 
+def op_pwd(_req):
+    return {"path": os.getcwd()}
+
 OPS = {
+    "pwd": op_pwd,
     "discover": op_discover,
     "matchDocument": op_match_document,
     "matchAcrossWorkspaces": op_match_across_workspaces,

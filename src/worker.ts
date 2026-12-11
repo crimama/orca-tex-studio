@@ -39,7 +39,7 @@ import {
 } from './texnote'
 import { buildTexDocumentTree } from './tree'
 
-const PLUGIN_VERSION = '0.2.3'
+const PLUGIN_VERSION = '0.2.4'
 const LOCAL_PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, safely under 1 MiB RPC cap
 
 type ActiveSelection = {
@@ -230,6 +230,18 @@ function normalizeBranch(branch: string | null | undefined): string {
   return (branch || '').replace(/^refs\/heads\//, '').trim()
 }
 
+function extractPathFromWorkspaceId(workspaceId: string | null | undefined): string | null {
+  if (!workspaceId) return null
+  const idx = workspaceId.indexOf('::')
+  if (idx < 0) return null
+  const candidate = workspaceId.slice(idx + 2).trim()
+  if (!candidate) return null
+  if (candidate.startsWith('/') || /^[A-Za-z]:[\\/]/.test(candidate)) {
+    return candidate
+  }
+  return null
+}
+
 async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
   if (refreshInFlight) return await refreshInFlight
   refreshInFlight = doRefreshWorkspaceInfo(orca).finally(() => {
@@ -264,16 +276,45 @@ async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
       )
     }))
 
-    let matched = manualWorkspaceOverrideId
-      ? workspaces.find((w) => w.id === manualWorkspaceOverrideId)
+    // Synthesize a remote workspace entry if readContext names a paired/remote workspace
+    // not included in local workspace.list (common on macOS Desktop paired to a Linux Orca server)
+    let syntheticFromCtx: WorkspaceSummary | null = null
+    if (ctx?.workspaceId) {
+      const ctxId = ctx.workspaceId
+      const alreadyListed = allWorkspaces.some(
+        (w) =>
+          w.id === ctxId ||
+          w.id.endsWith(ctxId) ||
+          ctxId.endsWith(w.id) ||
+          (w.id.split('::')[0] && w.id.split('::')[0] === ctxId.split('::')[0])
+      )
+      if (!alreadyListed) {
+        const extractedPath = extractPathFromWorkspaceId(ctxId) || ''
+        const isRem = extractedPath ? !fs.existsSync(extractedPath) : true
+        syntheticFromCtx = {
+          id: ctxId,
+          name:
+            ctx.displayName ||
+            (extractedPath ? path.posix.basename(extractedPath.replace(/\\/g, '/')) : 'Remote'),
+          path: extractedPath,
+          branch: ctx.branch || null,
+          hostId: isRem ? 'remote-context' : 'local',
+          isRemote: isRem
+        }
+        allWorkspaces = [syntheticFromCtx, ...allWorkspaces]
+      }
+    }
+
+    let matched: WorkspaceSummary | undefined = manualWorkspaceOverrideId
+      ? allWorkspaces.find((w) => w.id === manualWorkspaceOverrideId)
       : undefined
 
     if (!matched && ctx?.workspaceId) {
       const ctxId = ctx.workspaceId
       matched =
-        workspaces.find((w) => w.id === ctxId) ||
-        workspaces.find((w) => w.id.endsWith(ctxId) || ctxId.endsWith(w.id)) ||
-        workspaces.find((w) => {
+        allWorkspaces.find((w) => w.id === ctxId) ||
+        allWorkspaces.find((w) => w.id.endsWith(ctxId) || ctxId.endsWith(w.id)) ||
+        allWorkspaces.find((w) => {
           const left = w.id.split('::')[0]
           const ctxLeft = ctxId.split('::')[0]
           return Boolean(left && left === ctxLeft)
@@ -282,10 +323,9 @@ async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
 
     if (!matched && ctx?.displayName) {
       const ctxBranch = normalizeBranch(ctx.branch)
-      const byName = workspaces.filter(
+      const byName = allWorkspaces.filter(
         (w) =>
           w.name === ctx.displayName ||
-          w.project === ctx.displayName ||
           path.posix.basename(w.path.replace(/\\/g, '/')) === ctx.displayName
       )
       matched =
@@ -296,7 +336,7 @@ async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
     // Fallback: match by checking which workspace owns any focused terminal
     if (!matched && ctx?.terminals && ctx.terminals.length > 0) {
       const ctxTermIds = new Set(ctx.terminals.map((t) => t.id))
-      for (const w of workspaces) {
+      for (const w of allWorkspaces) {
         try {
           const tl = await orca.host.call('terminal.list', { workspaceId: w.id })
           if ((tl.terminals || []).some((t) => ctxTermIds.has(t.id))) {
@@ -309,24 +349,36 @@ async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    if (!matched && workspaces.length > 0) {
-      // Pick most recently active workspace instead of arbitrary index 0
-      const sorted = [...workspaces].sort(
-        (a, b) => (b.status?.lastActivityAt || 0) - (a.status?.lastActivityAt || 0)
-      )
-      matched = sorted[0]
+    if (!matched && allWorkspaces.length > 0) {
+      matched = allWorkspaces[0]
     }
 
     const prevKey = `${activeWorkspaceId}:${activeWorkspacePath}`
     activeWorkspaceId = matched?.id || ctx?.workspaceId || null
     activeWorkspaceName = matched?.name || ctx?.displayName || null
-    activeWorkspacePath = matched?.path || null
+    activeWorkspacePath = matched?.path || extractPathFromWorkspaceId(activeWorkspaceId) || null
     activeHostId = matched?.hostId ?? null
     activeBranch = matched?.branch || ctx?.branch || null
     activeIsRemote = Boolean(
-      activeWorkspacePath &&
-        ((activeHostId && activeHostId !== 'local') || !fs.existsSync(activeWorkspacePath))
+      matched?.isRemote ||
+        (activeHostId && activeHostId !== 'local') ||
+        (activeWorkspacePath && !fs.existsSync(activeWorkspacePath))
     )
+
+    // If remote workspace had no path in its ID, query cwd from the remote workspace terminal
+    if (activeIsRemote && activeWorkspaceId && !activeWorkspacePath && remoteBridge) {
+      try {
+        const pwdRes = await remoteBridge.call<{ path?: string }>(activeWorkspaceId, 'pwd', {})
+        if (pwdRes?.path) {
+          activeWorkspacePath = pwdRes.path
+          if (syntheticFromCtx && syntheticFromCtx.id === activeWorkspaceId) {
+            syntheticFromCtx.path = pwdRes.path
+          }
+        }
+      } catch (err) {
+        lastRemoteError = err instanceof Error ? err.message : String(err)
+      }
+    }
 
     const nextKey = `${activeWorkspaceId}:${activeWorkspacePath}`
     if (activeWorkspacePath && (nextKey !== prevKey || cachedProjects.length === 0)) {
