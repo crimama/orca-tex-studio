@@ -85,7 +85,7 @@ export class PdfPreviewView {
     if (sameHash) return
 
     this.pdfBytes = bytes
-    this.pdfHash = hash
+    this.pdfHash = null
 
     if (this.pdfDoc) {
       try {
@@ -106,6 +106,7 @@ export class PdfPreviewView {
     })
     this.pdfDoc = await loadingTask.promise
     await this._renderAllPages({ preserveScroll: true })
+    this.pdfHash = hash
   }
 
   clear(message = 'No compiled PDF yet. Click Compile to build.') {
@@ -223,15 +224,12 @@ export class PdfPreviewView {
             const pNum = Number(item.target.dataset.page)
             const entry = this.pageEntries.get(pNum)
             if (entry && !entry.rendered && !entry.rendering) {
-              void this._renderSinglePage(entry, token)
+              void this._renderSinglePage(entry, token).catch((err) => console.error('PDF page render failed', err))
             }
           }
         },
         { root: this.scrollContainer, rootMargin: '700px 0px' }
       )
-      for (const entry of this.pageEntries.values()) {
-        this._observer.observe(entry.wrap)
-      }
     }
 
     // Eagerly render currently visible page and its neighbors immediately
@@ -251,6 +249,16 @@ export class PdfPreviewView {
     for (const entry of eager) {
       if (token !== this._renderToken) return
       await this._renderSinglePage(entry, token)
+    }
+    if (this._observer) {
+      for (const entry of this.pageEntries.values()) {
+        this._observer.observe(entry.wrap)
+      }
+    } else {
+      for (const entry of this.pageEntries.values()) {
+        if (token !== this._renderToken) return
+        await this._renderSinglePage(entry, token)
+      }
     }
   }
 
@@ -301,7 +309,7 @@ export class PdfPreviewView {
   }
 
   _bindPageInteractions(entry) {
-    const { wrap, pageNum, viewport } = entry
+    const { wrap, pageNum } = entry
 
     // Alt+Click or Cmd+Click -> SyncTeX to TeX source
     wrap.addEventListener('click', (e) => {
@@ -310,8 +318,8 @@ export class PdfPreviewView {
       const rect = wrap.getBoundingClientRect()
       const xPx = e.clientX - rect.left
       const yPx = e.clientY - rect.top
-      const xPt = xPx / viewport.scale
-      const yPt = yPx / viewport.scale
+      const xPt = xPx / entry.viewport.scale
+      const yPt = yPx / entry.viewport.scale
       this.onSyncToSource({ page: pageNum, xPt, yPt })
     })
 

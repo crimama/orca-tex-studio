@@ -1322,6 +1322,7 @@ async function openSelectionPopover(sel) {
       xPt: sel.xPt,
       yPt: sel.yPt
     })
+    if (state.pendingSelection !== sel) return
     if (sync?.found && sync.relPath && sync.line) {
       state.popoverSource = { path: sync.relPath, line: sync.line }
       refs.popoverSource.textContent = `${sync.relPath}:${sync.line}`
@@ -1329,6 +1330,7 @@ async function openSelectionPopover(sel) {
       refs.popoverSource.textContent = `Page ${sel.page}`
     }
   } catch {
+    if (state.pendingSelection !== sel) return
     refs.popoverSource.textContent = `Page ${sel.page}`
   }
 }
@@ -1341,6 +1343,15 @@ function closeSelectionPopover() {
   } catch {
     // ignore
   }
+}
+
+const pendingNotes = new Map()
+
+function mergePendingNotes(notes, projectDir, target) {
+  const ids = new Set(notes.map((note) => note.id))
+  return [...notes, ...Array.from(pendingNotes.values())
+    .filter((item) => item.projectDir === projectDir && item.target === target && !ids.has(item.note.id))
+    .map((item) => item.note)]
 }
 
 async function commitSelectionNote({ sendToAi, highlightOnly }) {
@@ -1369,6 +1380,8 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
     updatedAt: now
   }
 
+  pendingNotes.set(optimisticId, { projectDir, target, note: optimisticNote })
+
   // Instant optimistic UI: close popover and paint highlight + card in 0ms
   closeSelectionPopover()
   state.notes = [...state.notes, optimisticNote]
@@ -1394,8 +1407,9 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
       },
       { timeoutMs: 120_000 }
     )
+    pendingNotes.delete(optimisticId)
     if (state.projectDir === projectDir && state.target === target) {
-      state.notes = res.notes || state.notes
+      state.notes = mergePendingNotes(res.notes || state.notes, projectDir, target)
       state.relMdPath = res.relMdPath || state.relMdPath
       pdfView.setNotes(state.notes, state.selectedNoteId)
       renderNotesUI()
@@ -1406,6 +1420,7 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
       showToast(comment ? 'Comment saved' : 'Highlight saved', 1800)
     }
   } catch (err) {
+    pendingNotes.delete(optimisticId)
     // Roll back optimistic note and restore popover with user's typed comment
     if (state.projectDir === projectDir && state.target === target) {
       state.notes = state.notes.filter((n) => n.id !== optimisticId)
@@ -1413,8 +1428,10 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
       pdfView.setNotes(state.notes, state.selectedNoteId)
       renderNotesUI()
     }
-    await openSelectionPopover(sel)
-    refs.popoverComment.value = comment
+    if (state.projectDir === projectDir && state.target === target) {
+      void openSelectionPopover(sel)
+      refs.popoverComment.value = comment
+    }
     showToast(`Failed to save note: ${err.message || err}`, 4000)
   }
 }
@@ -1622,6 +1639,7 @@ async function loadPdf({ preferCache = false } = {}) {
     }
 
     const totalLen = chunks.reduce((acc, c) => acc + (c?.byteLength || 0), 0)
+    if (totalLen !== meta.size) throw new Error('Incomplete PDF transfer')
     const merged = new Uint8Array(totalLen)
     let offset = 0
     for (const c of chunks) {
@@ -1644,17 +1662,20 @@ async function loadPdf({ preferCache = false } = {}) {
 
 async function loadNotes({ force = false } = {}) {
   if (!state.projectDir || !state.target) return
+  const projectDir = state.projectDir
+  const target = state.target
   try {
     const res = await orca.plugin.request(
       'notes.list',
       {
-        projectDir: state.projectDir,
-        target: state.target,
+        projectDir,
+        target,
         force
       },
       { timeoutMs: 120_000 }
     )
-    state.notes = res.notes || []
+    if (state.projectDir !== projectDir || state.target !== target) return
+    state.notes = mergePendingNotes(res.notes || [], projectDir, target)
     state.relMdPath = res.relMdPath || '.texnote/notes.md'
     pdfView.setNotes(state.notes, state.selectedNoteId)
     renderNotesUI()
@@ -1954,7 +1975,7 @@ async function boot() {
   })
   orca.plugin.on('notes.changed', (ev) => {
     if (ev.projectDir === state.projectDir && ev.target === state.target) {
-      state.notes = ev.notes || []
+      state.notes = mergePendingNotes(ev.notes || [], ev.projectDir, ev.target)
       pdfView.setNotes(state.notes, state.selectedNoteId)
       renderNotesUI()
     }
@@ -2027,7 +2048,7 @@ async function boot() {
       renderTreeUI()
       const diagText =
         matchDiag ||
-        `v0.3.0 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
+        `v0.3.1 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
       refs.logPre.textContent = diagText
       refs.pdfScroll.innerHTML = ''
       const box = document.createElement('div')
@@ -2036,7 +2057,7 @@ async function boot() {
       box.style.textAlign = 'left'
       box.style.maxWidth = '560px'
       box.innerHTML = `
-        <strong style="color:var(--ts-fg);">TeX Studio v0.3.0 — Could not auto-match this .tex file</strong>
+        <strong style="color:var(--ts-fg);">TeX Studio v0.3.1 — Could not auto-match this .tex file</strong>
         <div style="font-size:11.5px;">Select the Workspace and Project in the top bar, or copy these diagnostics:</div>
         <pre id="unmatched-diag" style="font-family:var(--ts-font-mono);font-size:10.5px;background:var(--ts-card);border:1px solid var(--ts-border);border-radius:6px;padding:8px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;"></pre>
         <div><button id="btn-copy-diag" class="ts-btn sm primary">Copy Diagnostics</button></div>

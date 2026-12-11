@@ -41,7 +41,7 @@ import {
 } from './texnote'
 import { buildTexDocumentTree } from './tree'
 
-const PLUGIN_VERSION = '0.3.0'
+const PLUGIN_VERSION = '0.3.1'
 const LOCAL_PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, safely under 1 MiB RPC cap
 const MAX_PDF_CACHE_BYTES = 48 * 1024 * 1024 // 48 MiB in-memory PDF LRU cache across tab switches
 
@@ -112,6 +112,7 @@ type ActiveSelection = {
 }
 
 let remoteBridge: RemoteWorkspaceBridge | null = null
+let notesBridge: RemoteWorkspaceBridge | null = null
 let activeWorkspaceId: string | null = null
 let activeWorkspaceName: string | null = null
 let activeWorkspacePath: string | null = null
@@ -134,7 +135,7 @@ let watchDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let lastSelfWriteTs = 0
 
 function makeKey(projectDir: string, target: string): string {
-  return `${projectDir}::${target}`
+  return `${activeWorkspaceId || 'local'}::${projectDir}::${target}`
 }
 
 function getWorkDirFor(projectDir: string, target: string): { workDir: string; isShadow: boolean } {
@@ -336,7 +337,7 @@ async function readNotesAny(
     let total = 0
     let isGzip = false
     do {
-      const part = await remoteBridge!.call<{
+      const part = await notesBridge!.call<{
         data: string
         digest: string
         total: number
@@ -871,6 +872,7 @@ async function buildWorkspaceState(
 
 export default function activate(orca: OrcaWorkerApi): void {
   remoteBridge = new RemoteWorkspaceBridge(orca)
+  notesBridge = new RemoteWorkspaceBridge(orca)
   orca.log('TeX Studio worker activated')
 
   orca.events.on('workspace.changed', async () => {
@@ -1436,13 +1438,18 @@ export default function activate(orca: OrcaWorkerApi): void {
             const c = pending.chunks.get(i)
             if (c) ordered.push(c)
           }
+          const bytes = Buffer.concat(ordered)
+          if (bytes.length !== pending.size || crypto.createHash('sha256').update(bytes).digest('hex') !== pending.hash) {
+            pendingPdfAssembly.delete(key)
+            throw new Error('PDF changed or was corrupted during transfer. Retry loading it.')
+          }
           setPdfCache(key, {
             hash: pending.hash,
             size: pending.size,
             mtimeMs: pending.mtimeMs,
             pdfPath: pending.pdfPath,
             isShadow: pending.isShadow,
-            bytes: Buffer.concat(ordered),
+            bytes,
             checkedAt: Date.now()
           })
           pendingPdfAssembly.delete(key)
@@ -1606,7 +1613,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const key = makeKey(projectDir, target)
     if (isRemoteReady()) {
-      const res = await remoteBridge!.call<{ note: TexNote; relMdPath: string; mdPath: string }>(
+      const res = await notesBridge!.call<{ note: TexNote; relMdPath: string; mdPath: string }>(
         activeWorkspaceId!,
         'notesAdd',
         { projectDir, target, note }
@@ -1651,7 +1658,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const key = makeKey(projectDir, target)
     if (isRemoteReady()) {
-      const res = await remoteBridge!.call<{ note: TexNote | null; relMdPath: string; mdPath: string }>(
+      const res = await notesBridge!.call<{ note: TexNote | null; relMdPath: string; mdPath: string }>(
         activeWorkspaceId!,
         'notesUpdate',
         { projectDir, target, id: req.id, patch }
@@ -1690,7 +1697,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const key = makeKey(projectDir, target)
     if (isRemoteReady()) {
-      const res = await remoteBridge!.call<{ deleted: boolean; relMdPath: string; mdPath: string }>(
+      const res = await notesBridge!.call<{ deleted: boolean; relMdPath: string; mdPath: string }>(
         activeWorkspaceId!,
         'notesDelete',
         { projectDir, target, id: req.id }
@@ -1822,7 +1829,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     const key = makeKey(projectDir, target)
     if (isRemoteReady()) {
-      const res = await remoteBridge!.call<{ relMdPath: string; mdPath: string }>(
+      const res = await notesBridge!.call<{ relMdPath: string; mdPath: string }>(
         activeWorkspaceId!,
         'notesAppendSent',
         { projectDir, target, noteIds: Array.from(sentIdSet), record: sentRecord }
@@ -1909,7 +1916,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     const key = makeKey(projectDir, target)
     if (isRemoteReady()) {
-      const res = await remoteBridge!.call<{ relMdPath: string; mdPath: string }>(
+      const res = await notesBridge!.call<{ relMdPath: string; mdPath: string }>(
         activeWorkspaceId!,
         'notesAppendSent',
         { projectDir, target, noteIds: Array.from(sentIdSet), record: launchRecord }
@@ -2004,6 +2011,10 @@ export async function deactivate(): Promise<void> {
   cachedProjects = []
   activeProjectDir = null
   activeTarget = null
+  if (notesBridge) {
+    await notesBridge.dispose()
+    notesBridge = null
+  }
   if (remoteBridge) {
     await remoteBridge.dispose()
     remoteBridge = null

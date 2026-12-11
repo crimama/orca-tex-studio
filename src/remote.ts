@@ -6,7 +6,7 @@ import * as zlib from 'node:zlib'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { LiveAgentSession } from './protocol'
 
-export const REMOTE_PDF_CHUNK_SIZE = 262_144 // 256 KiB raw -> streamed via cursor-based terminal.read
+export const REMOTE_PDF_CHUNK_SIZE = 49_152 // Keep encoded responses within the terminal buffer
 
 // Self-contained Python 3 helper executed on the remote workspace host (e.g., Linux server)
 export const REMOTE_HELPER_PY = String.raw`#!/usr/bin/env python3
@@ -643,7 +643,7 @@ def op_notes_chunk(req):
         raise ValueError("Notes changed while reading; please retry")
     payload = gzip.compress(raw)
     offset = int(req.get("offset", 0))
-    chunk = payload[offset:offset + 98304]
+    chunk = payload[offset:offset + 49152]
     return {"data": base64.b64encode(chunk).decode("ascii"), "digest": digest, "total": len(payload), "gzip": True}
 
 def render_notes_md(target: str, notes: list) -> str:
@@ -710,7 +710,8 @@ def op_notes_add(req):
     cur = op_notes_read(req)
     notes = list(cur["notes"])
     note = req["note"]
-    notes.append(note)
+    if not any(n.get("id") == note.get("id") for n in notes):
+        notes.append(note)
     written = write_notes_atomic(req["projectDir"], req["target"], notes)
     return {"note": note, "count": len(notes), **written}
 

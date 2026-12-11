@@ -1071,6 +1071,8 @@ test('REMOTE_HELPER_PY atomic notesAdd/notesUpdate/notesDelete/notesAppendSent s
     const added = runOp({ op: 'notesAdd', projectDir: tmpDir, target: 'main_ko.tex', note })
     assert.equal(added.count, 1)
     assert.equal(added.relMdPath, '.texnote/notes-main_ko.md')
+    const retried = runOp({ op: 'notesAdd', projectDir: tmpDir, target: 'main_ko.tex', note })
+    assert.equal(retried.count, 1)
 
     const updated = runOp({
       op: 'notesUpdate',
