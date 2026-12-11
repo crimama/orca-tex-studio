@@ -11,6 +11,7 @@ export const REMOTE_PDF_CHUNK_SIZE = 49_152 // 48 KiB raw -> ~64 KiB b64 -> 1024
 export const REMOTE_HELPER_PY = String.raw`#!/usr/bin/env python3
 import base64
 import hashlib
+import gzip
 import json
 import os
 import re
@@ -627,13 +628,21 @@ def op_notes_read(req):
     jp = pdir / ".texnote" / jname
     notes = []
     if jp.is_file():
-        try:
-            d = json.loads(jp.read_text("utf-8"))
-            if isinstance(d, list):
-                notes = d
-        except Exception:
-            notes = []
+        d = json.loads(jp.read_text("utf-8"))
+        if not isinstance(d, list):
+            raise ValueError(f"Invalid notes file: {jp}")
+        notes = d
     return {"notes": notes, "relMdPath": f".texnote/{mname}", "mdPath": str(pdir / ".texnote" / mname)}
+
+def op_notes_chunk(req):
+    result = op_notes_read(req)
+    data = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    if req.get("digest") and req["digest"] != digest:
+        raise ValueError("Notes changed while reading; please retry")
+    offset = int(req.get("offset", 0))
+    chunk = data[offset:offset + 24576]
+    return {"data": base64.b64encode(chunk).decode("ascii"), "digest": digest, "total": len(data)}
 
 def op_notes_write(req):
     pdir = Path(req["projectDir"])
@@ -667,6 +676,7 @@ OPS = {
     "synctexEdit": op_synctex_edit,
     "synctexView": op_synctex_view,
     "notesRead": op_notes_read,
+    "notesChunk": op_notes_chunk,
     "notesWrite": op_notes_write,
     "writeTarget": op_write_target,
 }
@@ -676,7 +686,10 @@ def main():
     raw_in = sys.stdin.read()
     clean_b64 = re.sub(r"\s+", "", raw_in)
     try:
-        req = json.loads(base64.b64decode(clean_b64).decode("utf-8"))
+        raw_req = base64.b64decode(clean_b64)
+        if raw_req.startswith(bytes([31, 139])):
+            raw_req = gzip.decompress(raw_req)
+        req = json.loads(raw_req.decode("utf-8"))
         fn = OPS.get(req.get("op"))
         if not fn:
             resp = {"ok": False, "error": f"Unknown op: {req.get('op')}"}
@@ -783,11 +796,16 @@ export class RemoteWorkspaceBridge {
 
   private async terminalCall(method: 'terminal.read' | 'terminal.sendText' | 'terminal.close', params: any): Promise<any> {
     const environment = this.cliTerminals.get(params.terminalId)
-    if (!environment) return this.orca.host.call(method, params)
+    if (!environment) {
+      const { cursor: _cursor, ...hostParams } = params
+      return this.orca.host.call(method, hostParams)
+    }
     const args = ['terminal', method === 'terminal.sendText' ? 'send' : method.slice('terminal.'.length),
       '--environment', environment, '--terminal', params.terminalId]
-    // Uncursored CLI reads cap previews at 32 KiB, which truncates PDF chunks.
-    if (method === 'terminal.read') args.push('--cursor', '0', '--limit', '2000')
+    if (method === 'terminal.read') {
+      if (params.cursor != null) args.push('--cursor', String(params.cursor))
+      args.push('--limit', '2000')
+    }
     if (method === 'terminal.sendText') {
       args.push('--text', params.text)
       if (params.enter) args.push('--enter')
@@ -797,7 +815,8 @@ export class RemoteWorkspaceBridge {
       throw new Error('Orca CLI ' + method + ' (' + params.terminalId + '): ' + (result.error?.message || 'failed'))
     }
     if (method === 'terminal.read') {
-      return { lines: result.result?.terminal?.tail || [], status: result.result?.terminal?.status }
+      const terminal = result.result?.terminal
+      return { lines: terminal?.tail || [], status: terminal?.status, nextCursor: terminal?.nextCursor, latestCursor: terminal?.latestCursor, truncated: terminal?.truncated }
     }
     return result.result
   }
@@ -939,7 +958,7 @@ export class RemoteWorkspaceBridge {
       const reqId = crypto.randomBytes(5).toString('hex')
       const startMarker = `<<<TS_B_${reqId}>>>`
       const endMarker = `<<<TS_E_${reqId}>>>`
-      const rawB64 = Buffer.from(JSON.stringify({ op, ...payload }), 'utf8').toString('base64')
+      const rawB64 = zlib.gzipSync(Buffer.from(JSON.stringify({ op, ...payload }), 'utf8')).toString('base64')
 
       let cmd: string
       if (rawB64.length <= 1800) {
@@ -982,6 +1001,9 @@ export class RemoteWorkspaceBridge {
         cmd = `python3 ${this.helperPath} ${reqId} < ${reqFile} && rm -f ${reqFile}`
       }
 
+      const baseline = await this.terminalCall('terminal.read', { terminalId, maxLines: 1 })
+      let cursor = baseline.latestCursor ?? baseline.nextCursor
+      let output = ''
       await this.terminalCall('terminal.sendText', {
         terminalId,
         text: cmd,
@@ -995,9 +1017,17 @@ export class RemoteWorkspaceBridge {
         pollMs = Math.min(260, pollMs + 25)
         const read = await this.terminalCall('terminal.read', {
           terminalId,
-          maxLines: 2000
+          maxLines: 2000,
+          cursor
         })
-        const joined = stripAnsi((read.lines || []).join('\n'))
+        if (cursor != null && read.truncated) throw new Error('Remote terminal output was truncated')
+        const lines = stripAnsi((read.lines || []).join('\n'))
+        if (cursor == null || read.nextCursor == null) output = lines
+        else {
+          output += lines + '\n'
+          cursor = read.nextCursor
+        }
+        const joined = output
         const endIdx = joined.lastIndexOf(endMarker)
         if (endIdx < 0) continue
         const startIdx = joined.lastIndexOf(startMarker, endIdx)

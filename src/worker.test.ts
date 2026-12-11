@@ -57,7 +57,12 @@ test('remote bridge uses paired CLI when host cannot resolve workspace', async (
       shell.stdin?.write(value + (args.includes('--enter') ? '\n' : ''))
       return { ok: true }
     }
-    if (args[1] === 'read') return { ok: true, result: { terminal: { tail: output.split('\n') } } }
+    if (args[1] === 'read') {
+      const lines = output.split('\n')
+      const cursorIndex = args.indexOf('--cursor')
+      const cursor = cursorIndex < 0 ? 0 : Number(args[cursorIndex + 1])
+      return { ok: true, result: { terminal: { tail: lines.slice(cursor), nextCursor: String(lines.length - 1), latestCursor: String(lines.length - 1) } } }
+    }
     if (args[1] === 'close') { shell.stdin?.end(); return { ok: true } }
     throw new Error('Unexpected CLI call')
   }
@@ -66,6 +71,28 @@ test('remote bridge uses paired CLI when host cannot resolve workspace', async (
   try {
     const result = await bridge.call<{ path: string }>(workspaceId, 'pwd', {})
     assert.equal(result.path, tmpDir)
+    const notes = Array.from({ length: 900 }, (_, i) => ({ id: String(i), comment: 'Korean comment 코멘트 ' + i + ' '.repeat(100) }))
+    await fs.mkdir(path.join(tmpDir, '.texnote'))
+    await fs.writeFile(path.join(tmpDir, '.texnote', 'notes.json'), JSON.stringify(notes))
+    const chunks: Buffer[] = []
+    let offset = 0
+    let digest: string | undefined
+    let total = 0
+    do {
+      const part = await bridge.call<{ data: string; digest: string; total: number }>(workspaceId, 'notesChunk', { projectDir: tmpDir, target: 'main.tex', offset, digest })
+      const chunk = Buffer.from(part.data, 'base64')
+      chunks.push(chunk)
+      offset += chunk.length
+      digest = part.digest
+      total = part.total
+    } while (offset < total)
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()).notes, notes)
+    await bridge.call(workspaceId, 'notesWrite', { projectDir: tmpDir, target: 'main.tex', jsonContent: JSON.stringify(notes), mdContent: 'saved' })
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(tmpDir, '.texnote', 'notes.json'), 'utf8')), notes)
+    await fs.writeFile(path.join(tmpDir, '.texnote', 'notes.json'), '{broken')
+    await assert.rejects(() => bridge.call(workspaceId, 'notesChunk', { projectDir: tmpDir, target: 'main.tex', offset: 0 }))
+    await assert.rejects(() => readNotes(tmpDir, 'main.tex'))
+    assert.equal(await fs.readFile(path.join(tmpDir, '.texnote', 'notes.json'), 'utf8'), '{broken')
     assert.ok(calls.some((args) => args[1] === 'create' && args.includes('paired')))
     assert.ok(calls.some((args) => args[1] === 'read' && args.includes('--cursor')))
   } finally {

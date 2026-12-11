@@ -1292,13 +1292,16 @@ function closeSelectionPopover() {
   }
 }
 
+let savingSelectionNote = false
+
 async function commitSelectionNote({ sendToAi, highlightOnly }) {
+  if (savingSelectionNote) return
   const sel = state.pendingSelection
   if (!sel || !state.projectDir || !state.target) return
   const comment = highlightOnly ? '' : refs.popoverComment.value.trim()
   const color = state.popoverColor
   const source = state.popoverSource
-  closeSelectionPopover()
+  savingSelectionNote = true
 
   try {
     const res = await orca.plugin.request('notes.add', {
@@ -1312,7 +1315,8 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
       kind: sel.kind || 'text',
       source,
       pdfHash: state.pdfHash
-    })
+    }, { timeoutMs: 300_000 })
+    if (state.pendingSelection === sel) closeSelectionPopover()
     state.notes = res.notes || []
     state.relMdPath = res.relMdPath || state.relMdPath
     state.selectedNoteId = res.note?.id || null
@@ -1325,6 +1329,8 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
     }
   } catch (err) {
     showToast(`Failed to save note: ${err.message || err}`)
+  } finally {
+    savingSelectionNote = false
   }
 }
 
@@ -1542,7 +1548,7 @@ async function loadNotes() {
     const res = await orca.plugin.request('notes.list', {
       projectDir: state.projectDir,
       target: state.target
-    })
+    }, { timeoutMs: 300_000 })
     state.notes = res.notes || []
     state.relMdPath = res.relMdPath || '.texnote/notes.md'
     pdfView.setNotes(state.notes, state.selectedNoteId)
@@ -1558,7 +1564,7 @@ async function updateNote(id, patch) {
     target: state.target,
     id,
     ...patch
-  })
+  }, { timeoutMs: 300_000 })
   state.notes = res.notes || []
   pdfView.setNotes(state.notes, state.selectedNoteId)
   renderNotesUI()
@@ -1569,7 +1575,7 @@ async function deleteNote(id) {
     projectDir: state.projectDir,
     target: state.target,
     id
-  })
+  }, { timeoutMs: 300_000 })
   state.checkedNoteIds.delete(id)
   if (state.selectedNoteId === id) state.selectedNoteId = null
   state.notes = res.notes || []

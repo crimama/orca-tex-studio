@@ -107,12 +107,13 @@ export async function readNotes(projectDir: string, target: string): Promise<Tex
   try {
     const raw = await fs.readFile(jsonPath, 'utf8')
     const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
+    if (!Array.isArray(parsed)) throw new Error(`Invalid notes file: ${jsonPath}`)
     return parsed
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
       .map((item, idx) => normalizeNote(item, idx))
-  } catch {
-    return []
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
   }
 }
 

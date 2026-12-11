@@ -193,11 +193,24 @@ async function readNotesAny(projectDir: string, target: string): Promise<{
   mdPath: string
 }> {
   if (isRemoteReady()) {
-    const res = await remoteBridge!.call<{ notes: TexNote[]; relMdPath: string; mdPath: string }>(
-      activeWorkspaceId!,
-      'notesRead',
-      { projectDir, target }
-    )
+    const chunks: Buffer[] = []
+    let offset = 0
+    let digest: string | undefined
+    let total = 0
+    do {
+      const part = await remoteBridge!.call<{ data: string; digest: string; total: number }>(
+        activeWorkspaceId!, 'notesChunk', { projectDir, target, offset, digest }
+      )
+      const chunk = Buffer.from(part.data, 'base64')
+      if (!chunk.length && offset < part.total) throw new Error('Incomplete remote notes response')
+      chunks.push(chunk)
+      offset += chunk.length
+      digest = part.digest
+      total = part.total
+    } while (offset < total)
+    const res = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      notes: TexNote[]; relMdPath: string; mdPath: string
+    }
     return {
       notes: Array.isArray(res.notes) ? res.notes : [],
       relMdPath: res.relMdPath || getNotesPaths(projectDir, target).relMdPath,
