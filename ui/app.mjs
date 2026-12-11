@@ -45,6 +45,8 @@ let liveCompileTimer = null
 let toastTimer = null
 let texEditor = null
 let pdfView = null
+let pdfLoadPromise = null
+let pdfLoadRequested = false
 const refs = {}
 
 function isEditingTabSessionFile() {
@@ -1424,7 +1426,7 @@ async function triggerCompile({ shadow = false, overlayText = null } = {}) {
     )
     handleCompileFinished(res)
     if (res.hasPdf) {
-      await loadPdfIfAvailable({ force: true })
+      await loadPdfIfAvailable()
     }
   } catch (err) {
     state.compiling = false
@@ -1448,18 +1450,39 @@ function handleCompileFinished(res) {
   }
 }
 
-async function loadPdfIfAvailable({ force = false } = {}) {
+async function loadPdfIfAvailable() {
+  pdfLoadRequested = true
+  if (pdfLoadPromise) return pdfLoadPromise
+  pdfLoadPromise = (async () => {
+    while (pdfLoadRequested) {
+      pdfLoadRequested = false
+      await loadPdf()
+    }
+  })()
+  try {
+    await pdfLoadPromise
+  } finally {
+    pdfLoadPromise = null
+  }
+}
+
+async function loadPdf() {
   if (!state.projectDir || !state.target) return
+  const projectDir = state.projectDir
+  const target = state.target
+  const isCurrent = () => state.projectDir === projectDir && state.target === target
+  if (!pdfView.pdfDoc) pdfView.clear('Loading PDF…')
   try {
     const meta = await orca.plugin.request('pdf.meta', {
-      projectDir: state.projectDir,
-      target: state.target
+      projectDir,
+      target
     })
+    if (!isCurrent()) return
     if (!meta?.exists || meta.totalChunks === 0) {
       pdfView.clear(`No PDF for ${state.target}. Click ▶ Compile to build.`)
       return
     }
-    if (!force && meta.hash && meta.hash === state.pdfHash) return
+    if (meta.hash && meta.hash === state.pdfHash && pdfView.pdfDoc) return
 
     const chunks = new Array(meta.totalChunks)
     // Sequential when remote (single serialized PTY), parallel batches of 4 when local
@@ -1472,8 +1495,8 @@ async function loadPdfIfAvailable({ force = false } = {}) {
             .request(
               'pdf.chunk',
               {
-                projectDir: state.projectDir,
-                target: state.target,
+                projectDir,
+                target,
                 index: j,
                 chunkSize: meta.chunkSize
               },
@@ -1485,6 +1508,11 @@ async function loadPdfIfAvailable({ force = false } = {}) {
         )
       }
       await Promise.all(batch)
+      if (!isCurrent()) return
+      const empty = refs.pdfScroll.querySelector('.empty-state')
+      if (empty && !pdfView.pdfDoc) {
+        empty.textContent = 'Loading PDF… ' + Math.min(i + batchSize, meta.totalChunks) + ' / ' + meta.totalChunks
+      }
     }
 
     const totalLen = chunks.reduce((acc, c) => acc + (c?.byteLength || 0), 0)
@@ -1496,11 +1524,15 @@ async function loadPdfIfAvailable({ force = false } = {}) {
       offset += c.byteLength
     }
 
-    state.pdfHash = meta.hash
     await pdfView.loadBytes(merged, meta.hash)
+    if (!isCurrent()) return
+    state.pdfHash = meta.hash
     pdfView.setNotes(state.notes, state.selectedNoteId)
   } catch (err) {
-    pdfView.clear(`Failed to render PDF: ${err.message || err}`)
+    if (isCurrent()) {
+      state.pdfHash = null
+      pdfView.clear(`Failed to render PDF: ${err.message || err}`)
+    }
   }
 }
 
@@ -1747,7 +1779,7 @@ async function boot() {
   })
   orca.plugin.on('pdf.updated', (ev) => {
     if (ev.projectDir === state.projectDir && ev.target === state.target) {
-      void loadPdfIfAvailable({ force: true })
+      void loadPdfIfAvailable()
     }
   })
   orca.plugin.on('notes.changed', (ev) => {
@@ -1809,7 +1841,7 @@ async function boot() {
       renderTreeUI()
       const diagText =
         matchDiag ||
-        `v0.2.7 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
+        `v0.2.8 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
       refs.logPre.textContent = diagText
       refs.pdfScroll.innerHTML = ''
       const box = document.createElement('div')
@@ -1818,7 +1850,7 @@ async function boot() {
       box.style.textAlign = 'left'
       box.style.maxWidth = '560px'
       box.innerHTML = `
-        <strong style="color:var(--ts-fg);">TeX Studio v0.2.7 — Could not auto-match this .tex file</strong>
+        <strong style="color:var(--ts-fg);">TeX Studio v0.2.8 — Could not auto-match this .tex file</strong>
         <div style="font-size:11.5px;">Select the Workspace and Project in the top bar, or copy these diagnostics:</div>
         <pre id="unmatched-diag" style="font-family:var(--ts-font-mono);font-size:10.5px;background:var(--ts-card);border:1px solid var(--ts-border);border-radius:6px;padding:8px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;"></pre>
         <div><button id="btn-copy-diag" class="ts-btn sm primary">Copy Diagnostics</button></div>
