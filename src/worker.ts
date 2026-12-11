@@ -57,6 +57,7 @@ let manualWorkspaceOverrideId: string | null = null
 let allWorkspaces: WorkspaceSummary[] = []
 let lastRemoteError: string | null = null
 let cachedProjects: TexProject[] = []
+let refreshInFlight: Promise<void> | null = null
 let activeProjectDir: string | null = null
 let activeTarget: string | null = null
 const latestWorkDirByKey = new Map<string, { workDir: string; isShadow: boolean }>()
@@ -223,11 +224,23 @@ async function writeNotesAny(
   return await writeNotes(projectDir, target, notes)
 }
 
+function normalizeBranch(branch: string | null | undefined): string {
+  return (branch || '').replace(/^refs\/heads\//, '').trim()
+}
+
 async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
+  if (refreshInFlight) return await refreshInFlight
+  refreshInFlight = doRefreshWorkspaceInfo(orca).finally(() => {
+    refreshInFlight = null
+  })
+  return await refreshInFlight
+}
+
+async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
   lastRemoteError = null
   try {
     const ctx = await orca.host.call('workspace.readContext', {})
-    const listRes = await orca.host.call('workspace.list', {})
+    const listRes = await orca.host.call('workspace.list', { includeStatus: true })
     const workspaces = listRes.workspaces || []
 
     allWorkspaces = workspaces.map((w) => ({
@@ -246,21 +259,28 @@ async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
       : undefined
 
     if (!matched && ctx?.workspaceId) {
+      const ctxId = ctx.workspaceId
       matched =
-        workspaces.find((w) => w.id === ctx.workspaceId) ||
-        workspaces.find(
-          (w) => w.id.endsWith(ctx.workspaceId!) || ctx.workspaceId!.endsWith(w.id)
-        )
+        workspaces.find((w) => w.id === ctxId) ||
+        workspaces.find((w) => w.id.endsWith(ctxId) || ctxId.endsWith(w.id)) ||
+        workspaces.find((w) => {
+          const left = w.id.split('::')[0]
+          const ctxLeft = ctxId.split('::')[0]
+          return Boolean(left && left === ctxLeft)
+        })
     }
 
     if (!matched && ctx?.displayName) {
+      const ctxBranch = normalizeBranch(ctx.branch)
       const byName = workspaces.filter(
         (w) =>
           w.name === ctx.displayName ||
+          w.project === ctx.displayName ||
           path.posix.basename(w.path.replace(/\\/g, '/')) === ctx.displayName
       )
       matched =
-        (ctx.branch ? byName.find((w) => w.branch === ctx.branch) : undefined) || byName[0]
+        (ctxBranch ? byName.find((w) => normalizeBranch(w.branch) === ctxBranch) : undefined) ||
+        byName[0]
     }
 
     // Fallback: match by checking which workspace owns any focused terminal
@@ -280,7 +300,11 @@ async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
     }
 
     if (!matched && workspaces.length > 0) {
-      matched = workspaces[0]
+      // Pick most recently active workspace instead of arbitrary index 0
+      const sorted = [...workspaces].sort(
+        (a, b) => (b.status?.lastActivityAt || 0) - (a.status?.lastActivityAt || 0)
+      )
+      matched = sorted[0]
     }
 
     const prevKey = `${activeWorkspaceId}:${activeWorkspacePath}`
@@ -681,30 +705,164 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('tex.matchDocument', async (input) => {
     const req = (input || {}) as { text?: string }
     if (typeof req.text !== 'string') return { matched: false }
-    if (cachedProjects.length === 0) await refreshWorkspaceInfo(orca)
-    if (cachedProjects.length === 0) return { matched: false }
+    if (allWorkspaces.length === 0) await refreshWorkspaceInfo(orca)
 
-    let hit: { projectDir: string; relFile: string; target: string } | null = null
-    if (isRemoteReady()) {
-      const res = await remoteBridge!.call<{
-        matched: boolean
-        projectDir?: string
-        relFile?: string
-        target?: string
-      }>(activeWorkspaceId!, 'matchDocument', {
-        projects: cachedProjects,
-        text: req.text
-      })
-      if (res.matched && res.projectDir && res.relFile && res.target) {
-        hit = { projectDir: res.projectDir, relFile: res.relFile, target: res.target }
+    // 1. Try exact match in the currently active workspace first
+    if (cachedProjects.length > 0) {
+      let exactHit: { projectDir: string; relFile: string; target: string; exact: boolean } | null = null
+      if (isRemoteReady()) {
+        try {
+          const res = await remoteBridge!.call<{
+            matched: boolean
+            exact?: boolean
+            projectDir?: string
+            relFile?: string
+            target?: string
+          }>(activeWorkspaceId!, 'matchDocument', {
+            projects: cachedProjects,
+            text: req.text,
+            allowFuzzy: false
+          })
+          if (res.matched && res.projectDir && res.relFile && res.target) {
+            exactHit = {
+              projectDir: res.projectDir,
+              relFile: res.relFile,
+              target: res.target,
+              exact: true
+            }
+          }
+        } catch (err) {
+          orca.log(`remote matchDocument failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      } else {
+        exactHit = await matchTexDocument(cachedProjects, req.text, { allowFuzzy: false })
       }
-    } else {
-      hit = await matchTexDocument(cachedProjects, req.text)
+      if (exactHit) {
+        await saveActiveSelection(orca, exactHit.projectDir, exactHit.target)
+        const state = await buildWorkspaceState(orca)
+        return { matched: true, ...exactHit, state }
+      }
     }
 
-    if (!hit) return { matched: false }
-    await saveActiveSelection(orca, hit.projectDir, hit.target)
-    return { matched: true, ...hit }
+    // 2. Search across ALL other workspaces (local & remote hosts) so opening a .tex file
+    //    from FSAD-TTA never gets stuck on a previously focused workspace like FINECap!
+    const otherLocal = allWorkspaces.filter((w) => !w.isRemote && w.id !== activeWorkspaceId)
+    for (const ws of otherLocal) {
+      try {
+        const projs = await discoverTexProjects(ws.path, 5)
+        const hit = await matchTexDocument(projs, req.text, { allowFuzzy: false })
+        if (hit) {
+          manualWorkspaceOverrideId = ws.id
+          activeWorkspaceId = ws.id
+          activeWorkspaceName = ws.name
+          activeWorkspacePath = ws.path
+          activeHostId = ws.hostId
+          activeBranch = ws.branch
+          activeIsRemote = false
+          cachedProjects = projs
+          await saveActiveSelection(orca, hit.projectDir, hit.target)
+          const state = await buildWorkspaceState(orca)
+          orca.panels.post('workspace.updated', state)
+          return { matched: true, ...hit, state }
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    // Group remote workspaces by hostId (one helper call searches all paths on the same remote host!)
+    const remoteByHost = new Map<string, WorkspaceSummary[]>()
+    for (const ws of allWorkspaces) {
+      if (!ws.isRemote) continue
+      const key = ws.hostId || 'remote'
+      const list = remoteByHost.get(key) || []
+      list.push(ws)
+      remoteByHost.set(key, list)
+    }
+
+    for (const [, hostWorkspaces] of remoteByHost.entries()) {
+      const anchorWs =
+        hostWorkspaces.find((w) => w.id === activeWorkspaceId) || hostWorkspaces[0]
+      if (!anchorWs || !remoteBridge) continue
+      try {
+        const res = await remoteBridge.call<{
+          matched: boolean
+          exact?: boolean
+          workspaceId?: string
+          projectDir?: string
+          relFile?: string
+          target?: string
+          projects?: TexProject[]
+        }>(
+          anchorWs.id,
+          'matchAcrossWorkspaces',
+          {
+            workspaces: hostWorkspaces.map((w) => ({ id: w.id, path: w.path })),
+            text: req.text,
+            maxDepth: 5
+          },
+          60_000
+        )
+        if (res.matched && res.workspaceId && res.projectDir && res.relFile && res.target) {
+          const hitWs = hostWorkspaces.find((w) => w.id === res.workspaceId) || anchorWs
+          manualWorkspaceOverrideId = hitWs.id
+          activeWorkspaceId = hitWs.id
+          activeWorkspaceName = hitWs.name
+          activeWorkspacePath = hitWs.path
+          activeHostId = hitWs.hostId
+          activeBranch = hitWs.branch
+          activeIsRemote = true
+          cachedProjects = res.projects || []
+          await saveActiveSelection(orca, res.projectDir, res.target)
+          const state = await buildWorkspaceState(orca)
+          orca.panels.post('workspace.updated', state)
+          return {
+            matched: true,
+            exact: Boolean(res.exact),
+            projectDir: res.projectDir,
+            relFile: res.relFile,
+            target: res.target,
+            state
+          }
+        }
+      } catch (err) {
+        lastRemoteError = err instanceof Error ? err.message : String(err)
+        orca.log(`remote matchAcrossWorkspaces failed: ${lastRemoteError}`)
+      }
+    }
+
+    // 3. High-confidence fuzzy match in the active workspace only (for unsaved edits)
+    if (cachedProjects.length > 0) {
+      let fuzzyHit: { projectDir: string; relFile: string; target: string } | null = null
+      if (isRemoteReady()) {
+        try {
+          const res = await remoteBridge!.call<{
+            matched: boolean
+            projectDir?: string
+            relFile?: string
+            target?: string
+          }>(activeWorkspaceId!, 'matchDocument', {
+            projects: cachedProjects,
+            text: req.text,
+            allowFuzzy: true
+          })
+          if (res.matched && res.projectDir && res.relFile && res.target) {
+            fuzzyHit = { projectDir: res.projectDir, relFile: res.relFile, target: res.target }
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        fuzzyHit = await matchTexDocument(cachedProjects, req.text, { allowFuzzy: true })
+      }
+      if (fuzzyHit) {
+        await saveActiveSelection(orca, fuzzyHit.projectDir, fuzzyHit.target)
+        const state = await buildWorkspaceState(orca)
+        return { matched: true, exact: false, ...fuzzyHit, state }
+      }
+    }
+
+    return { matched: false }
   })
 
   orca.panels.handle('tex.readFile', async (input) => {
@@ -1361,7 +1519,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `Sent ${openNotes.length} open comment(s) to ${preferred.title} (${settings.defaultSendMode}).`
   })
 
-  void refreshWorkspaceInfo(orca)
+  // Workspace info is loaded lazily on first state.get / command / workspace.changed
 }
 
 export async function deactivate(): Promise<void> {

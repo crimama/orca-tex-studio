@@ -299,20 +299,29 @@ async function readReferencedPreambles(workDir: string, texSource: string): Prom
   return chunks.join('\n')
 }
 
+const BOILERPLATE_LINE_RE =
+  /^\\(?:documentclass|usepackage|begin\{document\}|end\{document\}|maketitle|bibliographystyle|bibliography|input|include|tableofcontents|appendix|clearpage|newpage|centering|hline|toprule|midrule|bottomrule)\b/
+
+function distinctiveLines(text: string): string[] {
+  return text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 12 && !l.startsWith('%') && !BOILERPLATE_LINE_RE.test(l))
+}
+
 export async function matchTexDocument(
   projects: TexProject[],
-  text: string
-): Promise<{ projectDir: string; relFile: string; target: string } | null> {
+  text: string,
+  options: { allowFuzzy?: boolean } = {}
+): Promise<{ projectDir: string; relFile: string; target: string; exact: boolean } | null> {
+  const { allowFuzzy = true } = options
   const normalizedTarget = text.replace(/\r\n/g, '\n')
+  const trimmedTarget = normalizedTarget.trimEnd()
   const targetHash = crypto.createHash('sha256').update(normalizedTarget).digest('hex')
+  const trimmedHash = crypto.createHash('sha256').update(trimmedTarget).digest('hex')
 
   let bestFuzzy: { projectDir: string; relFile: string; target: string; score: number } | null = null
-  const targetLines = new Set(
-    normalizedTarget
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.length >= 8)
-  )
+  const targetLines = new Set(distinctiveLines(normalizedTarget))
 
   for (const project of projects) {
     for (const relFile of project.files) {
@@ -326,21 +335,19 @@ export async function matchTexDocument(
       }
       const inferredTarget = project.targets.includes(relFile) ? relFile : project.defaultTarget
       const hash = crypto.createHash('sha256').update(content).digest('hex')
-      if (hash === targetHash) {
-        return { projectDir: project.projectDir, relFile, target: inferredTarget }
+      const cTrimHash = crypto.createHash('sha256').update(content.trimEnd()).digest('hex')
+      if (hash === targetHash || cTrimHash === trimmedHash) {
+        return { projectDir: project.projectDir, relFile, target: inferredTarget, exact: true }
       }
-      if (targetLines.size > 0) {
-        const fileLines = content
-          .split('\n')
-          .map((l) => l.trim())
-          .filter((l) => l.length >= 8)
-        if (fileLines.length === 0) continue
+      if (allowFuzzy && targetLines.size >= 2) {
+        const fileLines = distinctiveLines(content)
+        if (fileLines.length < 2) continue
         let overlap = 0
         for (const l of fileLines) {
           if (targetLines.has(l)) overlap++
         }
         const score = (2 * overlap) / (fileLines.length + targetLines.size)
-        if (score >= 0.45 && (!bestFuzzy || score > bestFuzzy.score)) {
+        if (score >= 0.72 && overlap >= 2 && (!bestFuzzy || score > bestFuzzy.score)) {
           bestFuzzy = { projectDir: project.projectDir, relFile, target: inferredTarget, score }
         }
       }
@@ -351,7 +358,8 @@ export async function matchTexDocument(
     return {
       projectDir: bestFuzzy.projectDir,
       relFile: bestFuzzy.relFile,
-      target: bestFuzzy.target
+      target: bestFuzzy.target,
+      exact: false
     }
   }
   return null

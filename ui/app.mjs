@@ -1768,10 +1768,13 @@ async function boot() {
       const match = await orca.plugin.request(
         'tex.matchDocument',
         { text: docSession.value },
-        { timeoutMs: 45_000 }
+        { timeoutMs: 60_000 }
       )
       if (match?.matched) {
         matched = true
+        if (match.state) {
+          applyWorkspaceState(match.state)
+        }
         state.projectDir = match.projectDir
         state.target = match.target
         state.tabRelFile = match.relFile
@@ -1786,17 +1789,18 @@ async function boot() {
     if (!matched) {
       state.tabRelFile = null
       state.activeRelFile = null
+      state.docTree = null
       renderWorkspaceSelectors()
+      renderTreeUI()
+      const wsInfo = `${ws?.workspaceName || '(none)'} [${ws?.hostId || 'local'}] (${ws?.workspacePath || ''})`
       if (ws?.remoteError) {
-        pdfView.clear(`Remote workspace error: ${ws.remoteError}`)
-      } else if (state.projectDir && state.target) {
-        await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
-        showToast('Opened buffer was not matched automatically — select its Workspace/Project above.', 4000)
+        pdfView.clear(`Remote workspace error on ${wsInfo}:\n${ws.remoteError}`)
       } else {
         pdfView.clear(
-          `Could not match this .tex file in workspace "${ws?.workspaceName || ''}". Pick the workspace above.`
+          `Opened .tex file was not matched automatically.\nFocused workspace: ${wsInfo}\nSelect the correct Workspace / Project in the top bar.`
         )
       }
+      showToast('Could not auto-match this .tex file — pick its Workspace/Project above.', 4500)
     }
   } else {
     await loadInitialState({ loadContent: true })

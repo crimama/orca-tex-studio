@@ -161,11 +161,23 @@ def op_discover(req):
     projects.sort(key=lambda x: x["relDir"])
     return {"projects": projects}
 
-def op_match_document(req):
-    projects = req.get("projects", [])
-    text = req.get("text", "").replace("\r\n", "\n")
-    t_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    t_lines = {ln.strip() for ln in text.split("\n") if len(ln.strip()) >= 8}
+BOILERPLATE_RE = re.compile(
+    r"^\\(?:documentclass|usepackage|begin\{document\}|end\{document\}|maketitle|bibliographystyle|bibliography|input|include|tableofcontents|appendix|clearpage|newpage|centering|hline|toprule|midrule|bottomrule)\b"
+)
+
+def distinctive_lines(text: str):
+    out = []
+    for ln in text.split("\n"):
+        s = ln.strip()
+        if len(s) >= 12 and not s.startswith("%") and not BOILERPLATE_RE.match(s):
+            out.append(s)
+    return out
+
+def match_in_projects(projects: list, text: str, allow_fuzzy: bool = True):
+    norm = text.replace("\r\n", "\n")
+    t_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+    t_trim_hash = hashlib.sha256(norm.rstrip().encode("utf-8")).hexdigest()
+    t_lines = set(distinctive_lines(norm))
     best = None
     for proj in projects:
         pdir = proj["projectDir"]
@@ -179,18 +191,56 @@ def op_match_document(req):
             except Exception:
                 continue
             inferred = rel if rel in targets else default_target
-            if hashlib.sha256(content.encode("utf-8")).hexdigest() == t_hash:
-                return {"matched": True, "projectDir": pdir, "relFile": rel, "target": inferred}
-            if t_lines:
-                f_lines = [ln.strip() for ln in content.split("\n") if len(ln.strip()) >= 8]
-                if not f_lines:
+            c_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            c_trim_hash = hashlib.sha256(content.rstrip().encode("utf-8")).hexdigest()
+            if c_hash == t_hash or c_trim_hash == t_trim_hash:
+                return {"matched": True, "exact": True, "projectDir": pdir, "relFile": rel, "target": inferred}
+            if allow_fuzzy and len(t_lines) >= 2:
+                f_lines = distinctive_lines(content)
+                if len(f_lines) < 2:
                     continue
                 overlap = sum(1 for ln in f_lines if ln in t_lines)
                 score = (2.0 * overlap) / (len(f_lines) + len(t_lines))
-                if score >= 0.45 and (best is None or score > best["score"]):
+                if score >= 0.72 and overlap >= 2 and (best is None or score > best["score"]):
                     best = {"projectDir": pdir, "relFile": rel, "target": inferred, "score": score}
     if best:
-        return {"matched": True, "projectDir": best["projectDir"], "relFile": best["relFile"], "target": best["target"]}
+        return {"matched": True, "exact": False, "projectDir": best["projectDir"], "relFile": best["relFile"], "target": best["target"], "score": best["score"]}
+    return {"matched": False}
+
+def op_match_document(req):
+    return match_in_projects(req.get("projects", []), req.get("text", ""), bool(req.get("allowFuzzy", True)))
+
+def op_match_across_workspaces(req):
+    ws_list = req.get("workspaces", [])
+    text = req.get("text", "")
+    max_depth = int(req.get("maxDepth", 5))
+    discovered_by_ws = []
+    # Pass 1: exact match across all workspaces on this remote host
+    for ws in ws_list:
+        wpath = ws.get("path")
+        if not wpath or not os.path.isdir(wpath):
+            continue
+        projs = op_discover({"workspacePath": wpath, "maxDepth": max_depth}).get("projects", [])
+        discovered_by_ws.append((ws, projs))
+        hit = match_in_projects(projs, text, allow_fuzzy=False)
+        if hit.get("matched"):
+            return {
+                "matched": True, "exact": True, "workspaceId": ws.get("id"),
+                "projectDir": hit["projectDir"], "relFile": hit["relFile"],
+                "target": hit["target"], "projects": projs,
+            }
+    # Pass 2: high-confidence distinctive-line fuzzy match
+    best = None
+    for ws, projs in discovered_by_ws:
+        hit = match_in_projects(projs, text, allow_fuzzy=True)
+        if hit.get("matched") and (best is None or hit.get("score", 0) > best["score"]):
+            best = {
+                "matched": True, "exact": False, "workspaceId": ws.get("id"),
+                "projectDir": hit["projectDir"], "relFile": hit["relFile"],
+                "target": hit["target"], "projects": projs, "score": hit.get("score", 0),
+            }
+    if best:
+        return best
     return {"matched": False}
 
 def extract_headings(content: str):
@@ -603,6 +653,7 @@ def op_write_target(req):
 OPS = {
     "discover": op_discover,
     "matchDocument": op_match_document,
+    "matchAcrossWorkspaces": op_match_across_workspaces,
     "tree": op_tree,
     "readFile": op_read_file,
     "writeFile": op_write_file,

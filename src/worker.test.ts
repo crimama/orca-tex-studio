@@ -443,7 +443,8 @@ test('worker remote mode boots over bash PTY, matches exact main_ko.tex, compile
           return { lines: lines.slice(-limit), truncated: lines.length > limit }
         },
         'terminal.close': () => {
-          bashProc?.kill('SIGTERM')
+          bashProc?.stdin?.end()
+          bashProc?.kill('SIGKILL')
           return { closed: true }
         }
       }
@@ -504,6 +505,162 @@ test('worker remote mode boots over bash PTY, matches exact main_ko.tex, compile
     }
   } finally {
     if (bashProc && !bashProc.killed) bashProc.kill('SIGKILL')
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('tex.matchDocument does not false-match FINECap boilerplate and switches to FSAD-TTA main_ko.tex across workspaces', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-crossws-'))
+  const wsFinecap = path.join(tmpDir, 'FINECap')
+  const wsFsad = path.join(tmpDir, 'FSAD-TTA')
+  const finecapPaper = path.join(wsFinecap, 'PaperWorks', 'IEEE')
+  const fsadPaper = path.join(wsFsad, 'PaperWorks', 'TASE-2027')
+  const bashProcs: Array<ReturnType<typeof spawn>> = []
+  try {
+    await fs.mkdir(finecapPaper, { recursive: true })
+    await fs.mkdir(fsadPaper, { recursive: true })
+
+    const finecapMain = [
+      '\\documentclass[journal]{IEEEtran}',
+      '\\input{preamble}',
+      '\\begin{document}',
+      '\\title{FINECap: Unbiased Image Captioning}',
+      '\\maketitle',
+      '\\input{sec/0_abstract}',
+      '\\input{sec/1_intro}',
+      '\\input{sec/2_related_work}',
+      '\\input{sec/3_method}',
+      '\\input{sec/4_experiments}',
+      '\\input{sec/6_conclusion}',
+      '\\bibliographystyle{IEEEtran}',
+      '\\bibliography{IEEEabrv,main}',
+      '\\end{document}',
+      ''
+    ].join('\n')
+    const fsadMainKo = [
+      '\\documentclass[journal]{IEEEtran}',
+      '\\input{preamble_ko}',
+      '\\begin{document}',
+      '\\title{ScopeAD: Few-Shot 산업 이상 국소화를 위한 관측 확장}',
+      '\\maketitle',
+      '\\input{sec_ko/0_abstract}',
+      '\\input{sec_ko/1_intro}',
+      '\\input{sec_ko/2_related_work}',
+      '\\input{sec_ko/3_method}',
+      '\\input{sec_ko/4_experiments}',
+      '\\input{sec_ko/6_conclusion}',
+      '\\bibliographystyle{IEEEtran}',
+      '\\bibliography{IEEEabrv,main}',
+      '\\end{document}',
+      ''
+    ].join('\n')
+
+    await fs.writeFile(path.join(finecapPaper, 'main.tex'), finecapMain, 'utf8')
+    await fs.writeFile(path.join(fsadPaper, 'main_ko.tex'), fsadMainKo, 'utf8')
+
+    let termBuf = ''
+    const host = mockHost({
+      results: {
+        // Simulate Orca reporting FINECap as focused while user clicks FSAD-TTA/main_ko.tex
+        'workspace.readContext': {
+          workspaceId: 'ws-finecap',
+          branch: 'main',
+          displayName: 'FINECap',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-finecap',
+              kind: 'folder',
+              name: 'FINECap',
+              path: wsFinecap,
+              branch: '',
+              hostId: 'runtime:linux-server'
+            },
+            {
+              id: 'ws-fsad',
+              kind: 'worktree',
+              name: 'FSAD-TTA',
+              path: wsFsad,
+              branch: 'refs/heads/main',
+              hostId: 'runtime:linux-server'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'terminal.list': { terminals: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'terminal.create': () => {
+          const p = spawn('bash', [], { cwd: tmpDir, stdio: ['pipe', 'pipe', 'pipe'] })
+          p.stdout?.on('data', (d: Buffer) => {
+            termBuf += d.toString('utf8')
+          })
+          p.stderr?.on('data', (d: Buffer) => {
+            termBuf += d.toString('utf8')
+          })
+          bashProcs.push(p)
+          return { terminalId: `term-remote-cross-${bashProcs.length}` }
+        },
+        'terminal.sendText': (params: unknown) => {
+          const p = params as { text: string; enter?: boolean }
+          const input = p.text + (p.enter ? '\n' : '')
+          termBuf += input
+          bashProcs[bashProcs.length - 1]?.stdin?.write(input)
+          return { accepted: true }
+        },
+        'terminal.read': (params: unknown) => {
+          const p = params as { maxLines?: number }
+          const lines = termBuf.split('\n')
+          return { lines: lines.slice(-(p.maxLines || 2000)), truncated: false }
+        },
+        'terminal.close': () => {
+          for (const p of bashProcs) {
+            try {
+              p.stdin?.end()
+              p.kill('SIGKILL')
+            } catch {
+              // ignore
+            }
+          }
+          return { closed: true }
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    try {
+      await worker.request('state.get', { rescan: true })
+      const res = (await worker.request('tex.matchDocument', { text: fsadMainKo })) as {
+        matched: boolean
+        exact: boolean
+        projectDir: string
+        relFile: string
+        target: string
+        state: { workspaceId: string; workspaceName: string; isRemote: boolean }
+      }
+      assert.equal(res.matched, true)
+      assert.equal(res.exact, true)
+      assert.equal(res.projectDir, fsadPaper)
+      assert.equal(res.relFile, 'main_ko.tex')
+      assert.equal(res.target, 'main_ko.tex')
+      assert.equal(res.state.workspaceId, 'ws-fsad')
+      assert.equal(res.state.workspaceName, 'FSAD-TTA')
+      assert.equal(res.state.isRemote, true)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    for (const p of bashProcs) {
+      try {
+        p.stdin?.end()
+        if (!p.killed) p.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+    }
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })
