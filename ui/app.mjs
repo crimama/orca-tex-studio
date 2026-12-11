@@ -706,6 +706,13 @@ function renderWorkspaceSelectors() {
     opt.textContent = 'No .tex projects'
     refs.selProject.append(opt)
   } else {
+    if (!state.projectDir) {
+      const placeholder = document.createElement('option')
+      placeholder.value = ''
+      placeholder.textContent = 'Select project…'
+      placeholder.selected = true
+      refs.selProject.append(placeholder)
+    }
     for (const p of projects) {
       const opt = document.createElement('option')
       opt.value = p.projectDir
@@ -1324,7 +1331,7 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
 async function loadInitialState({ rescan = false, loadContent = true } = {}) {
   try {
     const ws = await orca.plugin.request('state.get', { rescan }, { timeoutMs: 60_000 })
-    applyWorkspaceState(ws)
+    applyWorkspaceState(ws, { adoptDefaultProject: loadContent })
     if (!loadContent) return ws
     if (state.projectDir && state.target) {
       await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
@@ -1342,7 +1349,7 @@ async function loadInitialState({ rescan = false, loadContent = true } = {}) {
   }
 }
 
-function applyWorkspaceState(ws) {
+function applyWorkspaceState(ws, { adoptDefaultProject = true } = {}) {
   state.workspace = ws
   state.agents = ws.agents || []
   if (ws.settings) {
@@ -1352,9 +1359,11 @@ function applyWorkspaceState(ws) {
     state.promptStyle = ws.settings.defaultPromptStyle || 'inline'
     state.defaultColor = ws.settings.defaultHighlightColor || 'yellow'
   }
-  if (!state.projectDir || !ws.projects.some((p) => p.projectDir === state.projectDir)) {
-    state.projectDir = ws.activeProjectDir
-    state.target = ws.activeTarget
+  if (adoptDefaultProject) {
+    if (!state.projectDir || !ws.projects.some((p) => p.projectDir === state.projectDir)) {
+      state.projectDir = ws.activeProjectDir
+      state.target = ws.activeTarget
+    }
   }
   renderWorkspaceSelectors()
   renderAgentsUI()
@@ -1761,9 +1770,10 @@ async function boot() {
       }
     })
 
-    // Fetch workspace list & projects first WITHOUT loading an unrelated project's PDF/tree yet
+    // Fetch workspace list & projects first WITHOUT adopting an unrelated project (e.g. FINECap)
     const ws = await loadInitialState({ loadContent: false })
     let matched = false
+    let matchDiag = ''
     try {
       const match = await orca.plugin.request(
         'tex.matchDocument',
@@ -1773,7 +1783,7 @@ async function boot() {
       if (match?.matched) {
         matched = true
         if (match.state) {
-          applyWorkspaceState(match.state)
+          applyWorkspaceState(match.state, { adoptDefaultProject: false })
         }
         state.projectDir = match.projectDir
         state.target = match.target
@@ -1781,26 +1791,44 @@ async function boot() {
         state.activeRelFile = match.relFile
         renderWorkspaceSelectors()
         await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
+      } else if (match?.diagnostics) {
+        matchDiag = match.diagnostics
       }
     } catch (err) {
+      matchDiag = `tex.matchDocument threw: ${err.message || err}`
       showToast(`Document match error: ${err.message || err}`, 4000)
     }
 
     if (!matched) {
+      state.projectDir = null
+      state.target = null
       state.tabRelFile = null
       state.activeRelFile = null
       state.docTree = null
       renderWorkspaceSelectors()
       renderTreeUI()
-      const wsInfo = `${ws?.workspaceName || '(none)'} [${ws?.hostId || 'local'}] (${ws?.workspacePath || ''})`
-      if (ws?.remoteError) {
-        pdfView.clear(`Remote workspace error on ${wsInfo}:\n${ws.remoteError}`)
-      } else {
-        pdfView.clear(
-          `Opened .tex file was not matched automatically.\nFocused workspace: ${wsInfo}\nSelect the correct Workspace / Project in the top bar.`
-        )
-      }
-      showToast('Could not auto-match this .tex file — pick its Workspace/Project above.', 4500)
+      const diagText =
+        matchDiag ||
+        `v0.2.3 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
+      refs.logPre.textContent = diagText
+      refs.pdfScroll.innerHTML = ''
+      const box = document.createElement('div')
+      box.className = 'empty-state'
+      box.style.alignItems = 'stretch'
+      box.style.textAlign = 'left'
+      box.style.maxWidth = '560px'
+      box.innerHTML = `
+        <strong style="color:var(--ts-fg);">TeX Studio v0.2.3 — Could not auto-match this .tex file</strong>
+        <div style="font-size:11.5px;">Select the Workspace and Project in the top bar, or copy these diagnostics:</div>
+        <pre id="unmatched-diag" style="font-family:var(--ts-font-mono);font-size:10.5px;background:var(--ts-card);border:1px solid var(--ts-border);border-radius:6px;padding:8px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;"></pre>
+        <div><button id="btn-copy-diag" class="ts-btn sm primary">Copy Diagnostics</button></div>
+      `
+      box.querySelector('#unmatched-diag').textContent = diagText
+      box.querySelector('#btn-copy-diag').addEventListener('click', () => {
+        void navigator.clipboard.writeText(diagText).then(() => showToast('Diagnostics copied'))
+      })
+      refs.pdfScroll.append(box)
+      showToast('Could not auto-match this .tex file — see diagnostics in PDF pane.', 4500)
     }
   } else {
     await loadInitialState({ loadContent: true })

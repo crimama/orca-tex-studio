@@ -39,6 +39,7 @@ import {
 } from './texnote'
 import { buildTexDocumentTree } from './tree'
 
+const PLUGIN_VERSION = '0.2.3'
 const LOCAL_PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, safely under 1 MiB RPC cap
 
 type ActiveSelection = {
@@ -55,6 +56,7 @@ let activeIsRemote = false
 let activeBranch: string | null = null
 let manualWorkspaceOverrideId: string | null = null
 let allWorkspaces: WorkspaceSummary[] = []
+let lastReadContext: { workspaceId?: string; branch?: string; displayName?: string; terminalCount: number } | null = null
 let lastRemoteError: string | null = null
 let cachedProjects: TexProject[] = []
 let refreshInFlight: Promise<void> | null = null
@@ -240,6 +242,14 @@ async function doRefreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
   lastRemoteError = null
   try {
     const ctx = await orca.host.call('workspace.readContext', {})
+    lastReadContext = ctx
+      ? {
+          workspaceId: ctx.workspaceId,
+          branch: ctx.branch,
+          displayName: ctx.displayName,
+          terminalCount: (ctx.terminals || []).length
+        }
+      : null
     const listRes = await orca.host.call('workspace.list', { includeStatus: true })
     const workspaces = listRes.workspaces || []
 
@@ -705,7 +715,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('tex.matchDocument', async (input) => {
     const req = (input || {}) as { text?: string }
     if (typeof req.text !== 'string') return { matched: false }
-    if (allWorkspaces.length === 0) await refreshWorkspaceInfo(orca)
+    // Always refresh workspace list so newly focused or paired workspaces are visible
+    await refreshWorkspaceInfo(orca)
+
+    const trace: string[] = []
+    trace.push(`plugin=v${PLUGIN_VERSION} os=${process.platform}`)
+    trace.push(`readContext=${JSON.stringify(lastReadContext)}`)
+    trace.push(
+      `workspaces(${allWorkspaces.length})=${allWorkspaces
+        .map((w) => `${w.name}[id=${w.id},host=${w.hostId || 'null'},remote=${w.isRemote},path=${w.path}]`)
+        .join(' ; ')}`
+    )
+    trace.push(`active=${activeWorkspaceName}[id=${activeWorkspaceId},remote=${activeIsRemote},projects=${cachedProjects.length}]`)
 
     // 1. Try exact match in the currently active workspace first
     if (cachedProjects.length > 0) {
@@ -732,7 +753,9 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           }
         } catch (err) {
-          orca.log(`remote matchDocument failed: ${err instanceof Error ? err.message : String(err)}`)
+          const msg = err instanceof Error ? err.message : String(err)
+          trace.push(`activeRemoteMatchErr=${msg}`)
+          orca.log(`remote matchDocument failed: ${msg}`)
         }
       } else {
         exactHit = await matchTexDocument(cachedProjects, req.text, { allowFuzzy: false })
@@ -742,10 +765,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         const state = await buildWorkspaceState(orca)
         return { matched: true, ...exactHit, state }
       }
+      trace.push(`activeExact=miss`)
     }
 
-    // 2. Search across ALL other workspaces (local & remote hosts) so opening a .tex file
-    //    from FSAD-TTA never gets stuck on a previously focused workspace like FINECap!
+    // 2. Search across ALL other local workspaces
     const otherLocal = allWorkspaces.filter((w) => !w.isRemote && w.id !== activeWorkspaceId)
     for (const ws of otherLocal) {
       try {
@@ -765,8 +788,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           orca.panels.post('workspace.updated', state)
           return { matched: true, ...hit, state }
         }
-      } catch {
-        // continue
+      } catch (err) {
+        trace.push(`localWsErr(${ws.name})=${err instanceof Error ? err.message : String(err)}`)
       }
     }
 
@@ -780,7 +803,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       remoteByHost.set(key, list)
     }
 
-    for (const [, hostWorkspaces] of remoteByHost.entries()) {
+    for (const [hostKey, hostWorkspaces] of remoteByHost.entries()) {
       const anchorWs =
         hostWorkspaces.find((w) => w.id === activeWorkspaceId) || hostWorkspaces[0]
       if (!anchorWs || !remoteBridge) continue
@@ -825,8 +848,10 @@ export default function activate(orca: OrcaWorkerApi): void {
             state
           }
         }
+        trace.push(`remoteHost(${hostKey})=miss`)
       } catch (err) {
         lastRemoteError = err instanceof Error ? err.message : String(err)
+        trace.push(`remoteHostErr(${hostKey})=${lastRemoteError}`)
         orca.log(`remote matchAcrossWorkspaces failed: ${lastRemoteError}`)
       }
     }
@@ -862,7 +887,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    return { matched: false }
+    if (lastRemoteError) trace.push(`lastRemoteError=${lastRemoteError}`)
+    return { matched: false, diagnostics: trace.join('\n') }
   })
 
   orca.panels.handle('tex.readFile', async (input) => {
