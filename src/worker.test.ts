@@ -4,10 +4,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { detectEngine, parseLatexDiagnostics, resolveTexBinary } from './compiler'
-import { findRemoteEnvironment, REMOTE_HELPER_PY, RemoteWorkspaceBridge } from './remote'
+import { findRemoteEnvironment, orcaCliCandidates, REMOTE_HELPER_PY, RemoteWorkspaceBridge } from './remote'
 import { formatNotesForAi, getNotesPaths, readNotes, writeNotes } from './texnote'
 import { buildTexDocumentTree, detectBuildScripts, selectBuildScriptForTarget } from './tree'
 import * as main from './worker'
+
+test('Orca CLI candidates omit an unset command on macOS and Linux', () => {
+  assert.deepEqual(orcaCliCandidates('darwin'), ['orca', '/opt/homebrew/bin/orca', '/usr/local/bin/orca'])
+  assert.deepEqual(orcaCliCandidates('linux'), ['orca-ide'])
+  assert.equal(orcaCliCandidates('darwin', '/custom/orca')[0], '/custom/orca')
+})
 
 test('paired environment selection rejects missing, ambiguous and unreachable workspaces', async () => {
   const workspaceId = 'repo::/remote/project'

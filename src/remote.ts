@@ -720,11 +720,15 @@ function sleep(ms: number): Promise<void> {
 type CliResult = { ok: boolean; result?: any; error?: { code?: string; message?: string } }
 type CliRunner = (args: string[]) => Promise<CliResult>
 
+export function orcaCliCandidates(platform: string, configuredCommand?: string): string[] {
+  const candidates = platform === 'darwin'
+    ? [configuredCommand, 'orca', '/opt/homebrew/bin/orca', '/usr/local/bin/orca']
+    : [configuredCommand, 'orca-ide']
+  return candidates.filter((value): value is string => Boolean(value))
+}
+
 async function runOrcaCli(args: string[]): Promise<CliResult> {
-  const candidates = process.platform === 'darwin'
-    ? [process.env.ORCA_CLI_COMMAND, 'orca', '/opt/homebrew/bin/orca', '/usr/local/bin/orca']
-    : [process.env.ORCA_CLI_COMMAND, 'orca-ide']
-    .filter((value): value is string => Boolean(value))
+  const candidates = orcaCliCandidates(process.platform, process.env.ORCA_CLI_COMMAND)
   for (const executable of candidates) {
     if (executable.includes('/') && !fs.existsSync(executable)) continue
     try {
