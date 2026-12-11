@@ -9,7 +9,11 @@ const state = {
   workspace: null,
   projectDir: null,
   target: null,
-  activeRelFile: null,
+  tabRelFile: null, // In editor mode: which file is bound to orca.document.session()
+  activeRelFile: null, // Currently displayed file in the TeX editor (can be root or any linked \input file)
+  linkedDirty: false, // True when editing a linked file (via worker fs) with unsaved edits
+  docTree: null,
+  showTreeSidebar: true,
   engine: 'auto',
   livePreview: true,
   sendMode: 'insert',
@@ -17,7 +21,7 @@ const state = {
   defaultColor: 'yellow',
   notes: [],
   relMdPath: '.texnote/notes.md',
-  noteFilter: 'open', // 'open' | 'resolved' | 'all'
+  noteFilter: 'open',
   selectedNoteId: null,
   checkedNoteIds: new Set(),
   editingNoteId: null,
@@ -28,14 +32,13 @@ const state = {
   pdfHash: null,
   pageInfo: { currentPage: 0, totalPages: 0, zoom: 115 },
   boxMode: false,
-  panelTab: 'pdf', // 'pdf' | 'notes' | 'tex' | 'log' (panel mode)
-  showNotesDrawer: true, // editor mode
-  showLogView: false, // editor mode
+  panelTab: 'pdf',
+  showNotesDrawer: true,
+  showLogView: false,
   pendingSelection: null,
   popoverColor: 'yellow',
   popoverSource: null,
-  docSession: null,
-  quickTexDirty: false
+  docSession: null
 }
 
 let liveCompileTimer = null
@@ -43,6 +46,14 @@ let toastTimer = null
 let texEditor = null
 let pdfView = null
 const refs = {}
+
+function isEditingTabSessionFile() {
+  return Boolean(
+    MODE === 'editor' &&
+      state.docSession &&
+      (!state.activeRelFile || state.activeRelFile === state.tabRelFile)
+  )
+}
 
 function showToast(msg, durationMs = 2600) {
   let el = document.getElementById('ts-toast')
@@ -98,23 +109,29 @@ function buildShell() {
   const root = document.getElementById('app')
   root.innerHTML = ''
 
-  // Top toolbar
   const topbar = document.createElement('div')
   topbar.className = 'topbar'
   topbar.innerHTML = `
     <div class="topbar-group">
+      ${
+        MODE === 'editor'
+          ? `<button id="btn-toggle-tree" class="ts-btn sm active" title="Toggle linked TeX files & outline tree">≡ Files</button>`
+          : ''
+      }
       <select id="sel-project" class="ts-select" title="TeX Project"></select>
-      <select id="sel-target" class="ts-select" title="Root TeX Target"></select>
-      <select id="sel-engine" class="ts-select" title="LaTeX Compiler" style="max-width:96px">
+      <select id="sel-target" class="ts-select" title="Root TeX Target (main)"></select>
+      <select id="sel-engine" class="ts-select" title="LaTeX Compiler" style="max-width:128px">
         <option value="auto">Auto</option>
+        <option value="script">Project script</option>
         <option value="pdflatex">pdfLaTeX</option>
         <option value="lualatex">LuaLaTeX</option>
         <option value="xelatex">XeLaTeX</option>
         <option value="latexmk">latexmk</option>
       </select>
+      <span id="remote-badge" class="remote-pill hidden" title="Compiling & editing on remote Orca workspace host">Remote</span>
     </div>
     <div class="topbar-group">
-      <button id="btn-compile" class="ts-btn primary" title="Compile LaTeX (Cmd/Ctrl+Shift+B)">▶ Compile</button>
+      <button id="btn-compile" class="ts-btn primary" title="Compile root TeX target (Cmd/Ctrl+Shift+B)">▶ Compile</button>
       ${
         MODE === 'editor'
           ? `<button id="btn-live" class="ts-btn" title="Auto-compile preview while typing">Live</button>`
@@ -136,14 +153,13 @@ function buildShell() {
   `
   root.append(topbar)
 
-  // Panel mode tab bar
   if (MODE === 'panel') {
     const tabs = document.createElement('div')
     tabs.className = 'panel-tabs'
     tabs.innerHTML = `
       <button class="panel-tab active" data-tab="pdf">PDF</button>
       <button class="panel-tab" data-tab="notes">Notes & AI <span id="tab-notes-badge" class="tab-badge">0</span></button>
-      <button class="panel-tab" data-tab="tex">Quick TeX</button>
+      <button class="panel-tab" data-tab="tex">TeX Files</button>
       <button class="panel-tab" data-tab="log">Log <span id="tab-log-badge" class="tab-badge hidden">0</span></button>
     `
     root.append(tabs)
@@ -154,17 +170,25 @@ function buildShell() {
   mainBody.className = 'main-body'
   root.append(mainBody)
 
+  // --- Root-Centered Document Tree Sidebar ---
+  const treeSidebar = document.createElement('div')
+  treeSidebar.className = 'tree-sidebar'
+  treeSidebar.innerHTML = `
+    <div class="pane-subheader">
+      <span>Document Tree</span>
+      <span class="topbar-spacer"></span>
+      <button id="btn-refresh-tree" class="ts-btn sm ghost" title="Refresh linked TeX structure">↻</button>
+    </div>
+    <div id="tree-scroll" class="tree-scroll"></div>
+  `
+
   // --- Editor Pane ---
   const editorPane = document.createElement('div')
   editorPane.className = 'editor-pane'
   editorPane.innerHTML = `
     <div class="pane-subheader">
-      ${
-        MODE === 'panel'
-          ? `<select id="sel-tex-file" class="ts-select" style="max-width:190px"></select>
-             <button id="btn-save-tex" class="ts-btn sm primary">Save & Build</button>`
-          : `<span id="editor-file-label" style="font-family:var(--ts-font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Active .tex buffer</span>`
-      }
+      <span id="editor-file-label" style="font-family:var(--ts-font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Active .tex buffer</span>
+      <button id="btn-save-linked" class="ts-btn sm primary hidden" title="Save this linked file and compile root target (Cmd/Ctrl+S)">Save & Build</button>
       <span class="topbar-spacer"></span>
       <span id="cursor-pos">Ln 1, Col 1</span>
       <button id="btn-sync-pdf" class="ts-btn sm ghost" title="SyncTeX jump from cursor line to PDF">→ PDF</button>
@@ -172,7 +196,6 @@ function buildShell() {
     <div id="tex-editor-mount" style="display:flex;flex:1;min-height:0;"></div>
   `
 
-  // --- Split Resizer (Editor mode only) ---
   const resizer = document.createElement('div')
   resizer.className = 'split-resizer'
 
@@ -251,12 +274,18 @@ function buildShell() {
   `
 
   if (MODE === 'editor') {
-    mainBody.append(editorPane, resizer, pdfPane, logPane, notesDrawer)
+    mainBody.append(treeSidebar, editorPane, resizer, pdfPane, logPane, notesDrawer)
   } else {
-    mainBody.append(pdfPane, notesDrawer, editorPane, logPane)
+    // In panel mode, place treeSidebar right above editorPane inside a flex wrapper
+    const texWrap = document.createElement('div')
+    texWrap.id = 'panel-tex-wrap'
+    texWrap.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;'
+    texWrap.append(treeSidebar, editorPane)
+    mainBody.append(pdfPane, notesDrawer, texWrap, logPane)
+    refs.panelTexWrap = texWrap
   }
 
-  // Selection popover (hidden by default)
+  // Selection popover
   const popover = document.createElement('div')
   popover.id = 'selection-popover'
   popover.className = 'selection-popover hidden'
@@ -279,9 +308,11 @@ function buildShell() {
   document.body.append(popover)
 
   // Cache refs
+  refs.btnToggleTree = document.getElementById('btn-toggle-tree')
   refs.selProject = document.getElementById('sel-project')
   refs.selTarget = document.getElementById('sel-target')
   refs.selEngine = document.getElementById('sel-engine')
+  refs.remoteBadge = document.getElementById('remote-badge')
   refs.btnCompile = document.getElementById('btn-compile')
   refs.btnLive = document.getElementById('btn-live')
   refs.compileStatus = document.getElementById('compile-status')
@@ -289,14 +320,16 @@ function buildShell() {
   refs.btnToggleNotes = document.getElementById('btn-toggle-notes')
   refs.notesCountTop = document.getElementById('notes-count-top')
   refs.btnRescan = document.getElementById('btn-rescan')
+  refs.treeSidebar = treeSidebar
+  refs.treeScroll = document.getElementById('tree-scroll')
+  refs.btnRefreshTree = document.getElementById('btn-refresh-tree')
   refs.editorPane = editorPane
   refs.resizer = resizer
   refs.pdfPane = pdfPane
   refs.notesDrawer = notesDrawer
   refs.logPane = logPane
-  refs.selTexFile = document.getElementById('sel-tex-file')
-  refs.btnSaveTex = document.getElementById('btn-save-tex')
   refs.editorFileLabel = document.getElementById('editor-file-label')
+  refs.btnSaveLinked = document.getElementById('btn-save-linked')
   refs.cursorPos = document.getElementById('cursor-pos')
   refs.btnSyncPdf = document.getElementById('btn-sync-pdf')
   refs.btnZoomOut = document.getElementById('btn-zoom-out')
@@ -333,30 +366,43 @@ function buildShell() {
 
   // Mount TeX Editor
   texEditor = new TexCodeEditor(document.getElementById('tex-editor-mount'), {
-    preventSaveDefault: MODE === 'panel',
+    preventSaveDefault: false,
     onChange: (nextVal) => {
-      if (MODE === 'editor' && state.docSession) {
+      if (isEditingTabSessionFile()) {
         state.docSession.change(nextVal)
         scheduleLivePreviewCompile(nextVal)
-      } else if (MODE === 'panel') {
-        state.quickTexDirty = true
-        if (refs.btnSaveTex) refs.btnSaveTex.textContent = 'Save* & Build'
+      } else {
+        state.linkedDirty = true
+        updateEditorHeader()
+        renderTreeUI()
+        scheduleLivePreviewCompile(nextVal)
       }
     },
     onCursorChange: (line, col) => {
       refs.cursorPos.textContent = `Ln ${line}, Col ${col}`
     },
     onSaveShortcut: async (val) => {
-      if (MODE === 'editor' && state.docSession) {
+      if (isEditingTabSessionFile()) {
         await state.docSession.flush().catch(() => {})
-      } else if (MODE === 'panel') {
-        await saveQuickTexFile(val, true)
+      } else if (state.activeRelFile) {
+        await saveLinkedFile(val, true)
       }
     },
     onSyncToPdf: (line, col) => {
       void runSyncTexToPdf(line, col)
     }
   })
+
+  // Intercept Cmd/Ctrl+S only when editing a linked file (not the tab's own Orca document)
+  texEditor.textarea.addEventListener(
+    'keydown',
+    (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && !isEditingTabSessionFile()) {
+        e.preventDefault()
+      }
+    },
+    true
+  )
 
   // Mount PDF Viewer
   pdfView = new PdfPreviewView(refs.pdfScroll, {
@@ -387,7 +433,6 @@ function buildShell() {
 }
 
 function bindControls() {
-  // Resizer (editor mode)
   if (MODE === 'editor') {
     let dragging = false
     refs.resizer.addEventListener('mousedown', (e) => {
@@ -396,8 +441,9 @@ function bindControls() {
       refs.resizer.classList.add('dragging')
       const onMove = (ev) => {
         if (!dragging) return
+        const treeW = state.showTreeSidebar ? refs.treeSidebar.offsetWidth : 0
         const totalW = refs.editorPane.parentElement.clientWidth
-        const nextW = Math.max(240, Math.min(totalW - 320, ev.clientX))
+        const nextW = Math.max(240, Math.min(totalW - treeW - 300, ev.clientX - treeW))
         refs.editorPane.style.width = `${nextW}px`
       }
       const onUp = () => {
@@ -410,6 +456,19 @@ function bindControls() {
       window.addEventListener('mouseup', onUp)
     })
   }
+
+  if (refs.btnToggleTree) {
+    refs.btnToggleTree.addEventListener('click', () => {
+      state.showTreeSidebar = !state.showTreeSidebar
+      applyLayoutVisibility()
+    })
+  }
+
+  refs.btnRefreshTree.addEventListener('click', () => void loadDocumentTree())
+
+  refs.btnSaveLinked.addEventListener('click', () => {
+    void saveLinkedFile(texEditor.getValue(), true)
+  })
 
   refs.selProject.addEventListener('change', async () => {
     const dir = refs.selProject.value
@@ -427,7 +486,14 @@ function bindControls() {
     state.engine = refs.selEngine.value
   })
 
-  refs.btnCompile.addEventListener('click', () => void triggerCompile({ shadow: false }))
+  refs.btnCompile.addEventListener('click', async () => {
+    // If editing a linked file with unsaved edits, save it first before real compile
+    if (!isEditingTabSessionFile() && state.linkedDirty && state.activeRelFile) {
+      await saveLinkedFile(texEditor.getValue(), true)
+      return
+    }
+    await triggerCompile({ shadow: false })
+  })
 
   if (refs.btnLive) {
     refs.btnLive.addEventListener('click', () => {
@@ -475,16 +541,6 @@ function bindControls() {
     })
   }
 
-  if (refs.selTexFile) {
-    refs.selTexFile.addEventListener('change', () => {
-      const rel = refs.selTexFile.value
-      if (rel) void loadQuickTexFile(rel)
-    })
-  }
-  if (refs.btnSaveTex) {
-    refs.btnSaveTex.addEventListener('click', () => void saveQuickTexFile(texEditor.getValue(), true))
-  }
-
   refs.btnSyncPdf.addEventListener('click', () => {
     const pos = texEditor.getCursorPosition()
     void runSyncTexToPdf(pos.line, pos.column)
@@ -500,7 +556,6 @@ function bindControls() {
     if (state.boxMode) showToast('Box Highlight mode: drag over a figure, table, or equation.')
   })
 
-  // AI Bridge controls
   refs.selAgent.addEventListener('change', () => {
     state.selectedTerminalId = refs.selAgent.value
   })
@@ -520,7 +575,6 @@ function bindControls() {
     await launchNewAgentWithNotes(agent)
   })
 
-  // Filter buttons
   refs.notesDrawer.querySelectorAll('[data-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.noteFilter = btn.dataset.filter
@@ -536,11 +590,16 @@ function bindControls() {
     renderNotesUI()
   })
 
-  // Popover controls
   refs.btnPopCancel.addEventListener('click', closeSelectionPopover)
-  refs.btnPopHighlight.addEventListener('click', () => void commitSelectionNote({ sendToAi: false, highlightOnly: true }))
-  refs.btnPopSave.addEventListener('click', () => void commitSelectionNote({ sendToAi: false, highlightOnly: false }))
-  refs.btnPopSend.addEventListener('click', () => void commitSelectionNote({ sendToAi: true, highlightOnly: false }))
+  refs.btnPopHighlight.addEventListener('click', () =>
+    void commitSelectionNote({ sendToAi: false, highlightOnly: true })
+  )
+  refs.btnPopSave.addEventListener('click', () =>
+    void commitSelectionNote({ sendToAi: false, highlightOnly: false })
+  )
+  refs.btnPopSend.addEventListener('click', () =>
+    void commitSelectionNote({ sendToAi: true, highlightOnly: false })
+  )
   refs.popoverComment.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeSelectionPopover()
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -567,7 +626,7 @@ function switchPanelTab(tab) {
   if (tab === 'tex' && !state.activeRelFile) {
     const proj = getActiveProject()
     const firstFile = state.target || proj?.files?.[0]
-    if (firstFile) void loadQuickTexFile(firstFile)
+    if (firstFile) void openLinkedFile(firstFile)
   }
 }
 
@@ -575,14 +634,31 @@ function applyLayoutVisibility() {
   if (MODE === 'panel') {
     refs.pdfPane.classList.toggle('hidden', state.panelTab !== 'pdf')
     refs.notesDrawer.classList.toggle('hidden', state.panelTab !== 'notes')
-    refs.editorPane.classList.toggle('hidden', state.panelTab !== 'tex')
+    refs.panelTexWrap.classList.toggle('hidden', state.panelTab !== 'tex')
     refs.logPane.classList.toggle('hidden', state.panelTab !== 'log')
   } else {
+    refs.treeSidebar.classList.toggle('hidden', !state.showTreeSidebar)
     refs.pdfPane.classList.toggle('hidden', state.showLogView)
     refs.logPane.classList.toggle('hidden', !state.showLogView)
     refs.notesDrawer.classList.toggle('hidden', !state.showNotesDrawer)
+    if (refs.btnToggleTree) refs.btnToggleTree.classList.toggle('active', state.showTreeSidebar)
     if (refs.btnToggleLog) refs.btnToggleLog.classList.toggle('active', state.showLogView)
     if (refs.btnToggleNotes) refs.btnToggleNotes.classList.toggle('active', state.showNotesDrawer)
+  }
+}
+
+function updateEditorHeader() {
+  const fileLabel = state.activeRelFile || state.target || 'Active .tex buffer'
+  const rootSuffix =
+    state.target && state.activeRelFile && state.activeRelFile !== state.target
+      ? `  (root: ${state.target})`
+      : ''
+  refs.editorFileLabel.textContent = fileLabel + rootSuffix
+
+  const showSaveBtn = !isEditingTabSessionFile() && Boolean(state.activeRelFile)
+  refs.btnSaveLinked.classList.toggle('hidden', !showSaveBtn)
+  if (showSaveBtn) {
+    refs.btnSaveLinked.textContent = state.linkedDirty ? 'Save* & Build' : 'Save & Build'
   }
 }
 
@@ -621,21 +697,224 @@ function renderWorkspaceSelectors() {
     }
   }
 
-  if (refs.selTexFile && activeProj) {
-    refs.selTexFile.innerHTML = ''
-    for (const f of activeProj.files) {
-      const opt = document.createElement('option')
-      opt.value = f
-      opt.textContent = f
-      if (f === state.activeRelFile) opt.selected = true
-      refs.selTexFile.append(opt)
-    }
+  // Update script option label if project has build_pdf_ko.sh / Makefile
+  const scriptOpt = refs.selEngine.querySelector('option[value="script"]')
+  if (scriptOpt) {
+    const scripts = activeProj?.buildScripts || []
+    const matchedScript =
+      scripts.find((s) => s.forTarget === state.target) ||
+      scripts.find((s) => !s.forTarget) ||
+      scripts[0]
+    scriptOpt.textContent = matchedScript ? `Script (${matchedScript.label})` : 'Project script'
+    scriptOpt.disabled = scripts.length === 0
   }
 
+  refs.remoteBadge.classList.toggle('hidden', !state.workspace?.isRemote)
   refs.selEngine.value = state.engine
   if (refs.btnLive) refs.btnLive.classList.toggle('active', state.livePreview)
   refs.selSendMode.value = state.sendMode
   refs.selPromptStyle.value = state.promptStyle
+  updateEditorHeader()
+}
+
+function renderTreeUI() {
+  refs.treeScroll.innerHTML = ''
+  const proj = getActiveProject()
+  if (!proj) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-state'
+    empty.textContent = 'No TeX project'
+    refs.treeScroll.append(empty)
+    return
+  }
+
+  const includedFiles = new Set()
+
+  function renderNode(node, depth) {
+    includedFiles.add(node.relPath)
+    const isActive = state.activeRelFile === node.relPath
+    const isDirty = isActive && state.linkedDirty && !isEditingTabSessionFile()
+
+    const btn = document.createElement('button')
+    btn.className = [
+      'tree-node',
+      isActive ? 'active' : '',
+      node.exists ? '' : 'missing'
+    ]
+      .filter(Boolean)
+      .join(' ')
+    btn.style.paddingLeft = `${6 + depth * 12}px`
+    btn.title = node.relPath + (node.includedFrom ? ` (from ${node.includedFrom}:${node.includeLine})` : '')
+
+    const icon =
+      node.kind === 'root'
+        ? '★'
+        : node.kind === 'preamble'
+          ? '⚙'
+          : node.kind === 'bib'
+            ? '📚'
+            : '📄'
+    const iconSpan = document.createElement('span')
+    iconSpan.textContent = icon
+    iconSpan.style.fontSize = '10.5px'
+
+    const nameSpan = document.createElement('span')
+    nameSpan.className = 'tree-node-name'
+    nameSpan.textContent = node.relPath
+
+    btn.append(iconSpan, nameSpan)
+
+    if (node.kind === 'root') {
+      const b = document.createElement('span')
+      b.className = 'tree-badge root'
+      b.textContent = 'root'
+      btn.append(b)
+    }
+    if (isDirty) {
+      const d = document.createElement('span')
+      d.className = 'tree-badge dirty'
+      d.textContent = '●'
+      btn.append(d)
+    }
+
+    btn.addEventListener('click', () => {
+      if (!node.exists) {
+        showToast(`File not found: ${node.relPath}`)
+        return
+      }
+      void openLinkedFile(node.relPath)
+    })
+    refs.treeScroll.append(btn)
+
+    // Render section headings inside this file
+    if (Array.isArray(node.headings) && node.headings.length > 0) {
+      for (const h of node.headings) {
+        const hb = document.createElement('button')
+        hb.className = 'tree-heading'
+        hb.style.paddingLeft = `${16 + depth * 12 + Math.min(2, Math.max(0, h.level - 1)) * 10}px`
+        hb.textContent = `§ ${h.title}`
+        hb.title = `${node.relPath}:${h.line} — ${h.title}`
+        hb.addEventListener('click', () => {
+          void openLinkedFile(node.relPath, h.line)
+        })
+        refs.treeScroll.append(hb)
+      }
+    }
+
+    for (const child of node.children || []) {
+      renderNode(child, depth + 1)
+    }
+  }
+
+  if (state.docTree) {
+    const title = document.createElement('div')
+    title.className = 'tree-section-title'
+    title.textContent = `Linked from ${state.target}`
+    refs.treeScroll.append(title)
+    renderNode(state.docTree, 0)
+  }
+
+  // Remaining files in project not directly linked from active root
+  const otherFiles = (proj.files || []).filter((f) => !includedFiles.has(f))
+  if (otherFiles.length > 0) {
+    const title = document.createElement('div')
+    title.className = 'tree-section-title'
+    title.textContent = 'Other project files'
+    refs.treeScroll.append(title)
+    for (const rel of otherFiles) {
+      const isActive = state.activeRelFile === rel
+      const btn = document.createElement('button')
+      btn.className = `tree-node${isActive ? ' active' : ''}`
+      btn.style.paddingLeft = '8px'
+      btn.title = rel
+      const nameSpan = document.createElement('span')
+      nameSpan.className = 'tree-node-name'
+      nameSpan.textContent = rel
+      btn.append(nameSpan)
+      btn.addEventListener('click', () => void openLinkedFile(rel))
+      refs.treeScroll.append(btn)
+    }
+  }
+}
+
+async function openLinkedFile(relPath, goToLine = null) {
+  if (!state.projectDir || !relPath) return
+  if (state.linkedDirty && state.activeRelFile && state.activeRelFile !== relPath && !isEditingTabSessionFile()) {
+    // Auto-save linked file edits before switching so no edits are ever lost
+    await saveLinkedFile(texEditor.getValue(), false)
+  }
+
+  // If switching back to the custom editor's own open document, restore docSession buffer
+  if (MODE === 'editor' && state.docSession && relPath === state.tabRelFile) {
+    state.activeRelFile = relPath
+    state.linkedDirty = false
+    texEditor.setReadOnly(state.docSession.readOnly)
+    texEditor.setValue(state.docSession.value, { preserveSelection: false })
+    updateEditorHeader()
+    renderTreeUI()
+    if (goToLine) texEditor.goToLine(goToLine)
+    return
+  }
+
+  try {
+    const res = await orca.plugin.request('tex.readFile', {
+      projectDir: state.projectDir,
+      relPath
+    })
+    state.activeRelFile = relPath
+    state.linkedDirty = false
+    texEditor.setReadOnly(false)
+    texEditor.setValue(res.content || '', { preserveSelection: false })
+    updateEditorHeader()
+    renderTreeUI()
+    if (goToLine) texEditor.goToLine(goToLine)
+  } catch (err) {
+    showToast(`Failed to open ${relPath}: ${err.message || err}`)
+  }
+}
+
+async function saveLinkedFile(content, compile) {
+  if (!state.projectDir || !state.activeRelFile) return
+  try {
+    await orca.plugin.request(
+      'tex.writeFile',
+      {
+        projectDir: state.projectDir,
+        relPath: state.activeRelFile,
+        content,
+        compile,
+        target: state.target,
+        engine: state.engine
+      },
+      { timeoutMs: 180_000 }
+    )
+    state.linkedDirty = false
+    updateEditorHeader()
+    renderTreeUI()
+    void loadDocumentTree()
+    showToast(compile ? `Saved ${state.activeRelFile} & compiled ${state.target}` : `Saved ${state.activeRelFile}`)
+  } catch (err) {
+    showToast(`Save failed: ${err.message || err}`)
+  }
+}
+
+async function loadDocumentTree() {
+  if (!state.projectDir || !state.target) {
+    state.docTree = null
+    renderTreeUI()
+    return
+  }
+  try {
+    const res = await orca.plugin.request('tex.tree', {
+      projectDir: state.projectDir,
+      target: state.target
+    })
+    state.docTree = res.tree || null
+    renderTreeUI()
+  } catch {
+    state.docTree = null
+    renderTreeUI()
+  }
 }
 
 function renderAgentsUI() {
@@ -861,7 +1140,11 @@ function renderDiagnosticsUI(result) {
     const ok = document.createElement('div')
     ok.style.color = 'var(--ts-muted-fg)'
     ok.style.fontSize = '11.5px'
-    ok.textContent = result ? 'No LaTeX errors or warnings.' : 'No build diagnostics yet.'
+    ok.textContent = result
+      ? result.ok
+        ? 'No LaTeX errors or warnings.'
+        : result.error || 'Compilation failed.'
+      : 'No build diagnostics yet.'
     refs.diagList.append(ok)
   } else {
     for (const d of diags) {
@@ -882,7 +1165,7 @@ function renderDiagnosticsUI(result) {
     }
   }
 
-  refs.logPre.textContent = result?.logTail || 'No build log yet.'
+  refs.logPre.textContent = result?.logTail || result?.error || 'No build log yet.'
 }
 
 function updateCompileStatusPill(status, text) {
@@ -925,7 +1208,6 @@ async function openSelectionPopover(sel) {
   refs.popover.style.top = `${top}px`
   setTimeout(() => refs.popoverComment.focus(), 10)
 
-  // Resolve SyncTeX in background
   try {
     const sync = await orca.plugin.request('synctex.edit', {
       projectDir: state.projectDir,
@@ -995,10 +1277,10 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
 
 async function loadInitialState({ rescan = false } = {}) {
   try {
-    const ws = await orca.plugin.request('state.get', { rescan })
+    const ws = await orca.plugin.request('state.get', { rescan }, { timeoutMs: 45_000 })
     applyWorkspaceState(ws)
     if (state.projectDir && state.target) {
-      await Promise.all([loadNotes(), loadPdfIfAvailable()])
+      await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
     } else {
       pdfView.clear('No LaTeX project (\\documentclass) found in this workspace.')
     }
@@ -1031,55 +1313,20 @@ async function selectProject(projectDir, target) {
     const ws = await orca.plugin.request('state.selectProject', { projectDir, target })
     state.projectDir = ws.activeProjectDir
     state.target = ws.activeTarget
-    state.activeRelFile = null
     state.checkedNoteIds.clear()
     applyWorkspaceState(ws)
-    await Promise.all([loadNotes(), loadPdfIfAvailable()])
+    await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
     if (MODE === 'panel' && state.panelTab === 'tex' && state.target) {
-      await loadQuickTexFile(state.target)
+      await openLinkedFile(state.target)
     }
   } catch (err) {
     showToast(`Switch failed: ${err.message || err}`)
   }
 }
 
-async function loadQuickTexFile(relPath) {
-  if (!state.projectDir || !relPath) return
-  try {
-    const res = await orca.plugin.request('tex.readFile', {
-      projectDir: state.projectDir,
-      relPath
-    })
-    state.activeRelFile = relPath
-    state.quickTexDirty = false
-    if (refs.selTexFile) refs.selTexFile.value = relPath
-    if (refs.btnSaveTex) refs.btnSaveTex.textContent = 'Save & Build'
-    texEditor.setValue(res.content || '', { preserveSelection: false })
-  } catch (err) {
-    showToast(`Read failed: ${err.message || err}`)
-  }
-}
-
-async function saveQuickTexFile(content, compile) {
-  if (!state.projectDir || !state.activeRelFile) return
-  try {
-    await orca.plugin.request('tex.writeFile', {
-      projectDir: state.projectDir,
-      relPath: state.activeRelFile,
-      content,
-      compile,
-      target: state.target
-    })
-    state.quickTexDirty = false
-    if (refs.btnSaveTex) refs.btnSaveTex.textContent = 'Save & Build'
-    showToast(`Saved ${state.activeRelFile}`)
-  } catch (err) {
-    showToast(`Save failed: ${err.message || err}`)
-  }
-}
-
 function scheduleLivePreviewCompile(nextText) {
   if (!state.livePreview || !state.projectDir || !state.target || !state.activeRelFile) return
+  if (state.engine === 'script') return // build scripts run on saved files
   if (liveCompileTimer) clearTimeout(liveCompileTimer)
   const delay = state.workspace?.settings?.compileDebounceMs || 1200
   liveCompileTimer = setTimeout(() => {
@@ -1094,7 +1341,7 @@ async function triggerCompile({ shadow = false, overlayText = null } = {}) {
     return
   }
   const overlay =
-    shadow && state.activeRelFile && typeof overlayText === 'string'
+    shadow && state.activeRelFile && typeof overlayText === 'string' && state.engine !== 'script'
       ? { relPath: state.activeRelFile, content: overlayText }
       : null
 
@@ -1111,7 +1358,7 @@ async function triggerCompile({ shadow = false, overlayText = null } = {}) {
         engine: state.engine,
         overlay
       },
-      { timeoutMs: 120_000 }
+      { timeoutMs: 180_000 }
     )
     handleCompileFinished(res)
     if (res.hasPdf) {
@@ -1153,18 +1400,23 @@ async function loadPdfIfAvailable({ force = false } = {}) {
     if (!force && meta.hash && meta.hash === state.pdfHash) return
 
     const chunks = new Array(meta.totalChunks)
-    const batchSize = 4
+    // Sequential when remote (single serialized PTY), parallel batches of 4 when local
+    const batchSize = state.workspace?.isRemote ? 1 : 4
     for (let i = 0; i < meta.totalChunks; i += batchSize) {
       const batch = []
       for (let j = i; j < Math.min(meta.totalChunks, i + batchSize); j++) {
         batch.push(
           orca.plugin
-            .request('pdf.chunk', {
-              projectDir: state.projectDir,
-              target: state.target,
-              index: j,
-              chunkSize: meta.chunkSize
-            })
+            .request(
+              'pdf.chunk',
+              {
+                projectDir: state.projectDir,
+                target: state.target,
+                index: j,
+                chunkSize: meta.chunkSize
+              },
+              { timeoutMs: 30_000 }
+            )
             .then((res) => {
               chunks[j] = base64ToUint8Array(res.dataBase64 || '')
             })
@@ -1350,7 +1602,7 @@ async function runSyncPdfToTex({ page, xPt, yPt }) {
     if (res?.found && res.relPath && res.line) {
       await jumpToSourceLocation(res.relPath, res.line)
     } else {
-      showToast('SyncTeX could not resolve source line (try recompiling).')
+      showToast('SyncTeX could not resolve source line (try recompiling with Auto/LuaLaTeX).')
     }
   } catch (err) {
     showToast(`SyncTeX error: ${err.message || err}`)
@@ -1381,17 +1633,17 @@ async function runSyncTexToPdf(line, column) {
 
 async function jumpToSourceLocation(relPath, line) {
   if (!state.projectDir || !relPath) return
-  if (MODE === 'editor' && state.activeRelFile === relPath) {
-    texEditor.goToLine(line)
+  // In Editor mode, switch the left TeX editor in-place to the linked file right beside the PDF!
+  if (MODE === 'editor') {
+    await openLinkedFile(relPath, line)
     showToast(`Jumped to ${relPath}:${line}`)
     return
   }
   if (MODE === 'panel' && state.panelTab === 'tex') {
-    await loadQuickTexFile(relPath)
-    texEditor.goToLine(line)
+    await openLinkedFile(relPath, line)
     return
   }
-  // Open the target file directly in Orca's editor tab
+  // In Panel PDF/Notes tab, open in Orca's native editor tab (or fallback to Quick TeX)
   try {
     await orca.plugin.request('tex.openInEditor', {
       projectDir: state.projectDir,
@@ -1401,8 +1653,7 @@ async function jumpToSourceLocation(relPath, line) {
   } catch {
     if (MODE === 'panel') {
       switchPanelTab('tex')
-      await loadQuickTexFile(relPath)
-      texEditor.goToLine(line)
+      await openLinkedFile(relPath, line)
     }
   }
 }
@@ -1412,7 +1663,6 @@ async function jumpToSourceLocation(relPath, line) {
 async function boot() {
   buildShell()
 
-  // Worker push events
   orca.plugin.on('workspace.updated', (ws) => {
     applyWorkspaceState(ws)
   })
@@ -1446,7 +1696,6 @@ async function boot() {
     }
   })
 
-  // Custom editor mode MUST connect document session immediately
   if (MODE === 'editor' && orca.document) {
     const docSession = await startTexDocumentSession()
     state.docSession = docSession
@@ -1454,22 +1703,25 @@ async function boot() {
     texEditor.setValue(docSession.value, { preserveSelection: false })
 
     docSession.onReplace((nextText) => {
-      texEditor.setValue(nextText, { preserveSelection: true })
+      if (isEditingTabSessionFile()) {
+        texEditor.setValue(nextText, { preserveSelection: true })
+      }
     })
 
-    // Load workspace state and match open document to its real project/file
     await loadInitialState()
     try {
-      const match = await orca.plugin.request('tex.matchDocument', { text: docSession.value })
+      const match = await orca.plugin.request(
+        'tex.matchDocument',
+        { text: docSession.value },
+        { timeoutMs: 30_000 }
+      )
       if (match?.matched) {
         state.projectDir = match.projectDir
         state.target = match.target
+        state.tabRelFile = match.relFile
         state.activeRelFile = match.relFile
-        if (refs.editorFileLabel) {
-          refs.editorFileLabel.textContent = `${match.relFile} (root: ${match.target})`
-        }
         renderWorkspaceSelectors()
-        await Promise.all([loadNotes(), loadPdfIfAvailable()])
+        await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
       }
     } catch {
       // keep default workspace selection

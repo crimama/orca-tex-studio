@@ -1,0 +1,789 @@
+import * as crypto from 'node:crypto'
+import type { OrcaWorkerApi } from 'orca/worker'
+
+export const REMOTE_PDF_CHUNK_SIZE = 49_152 // 48 KiB raw -> ~64 KiB b64 -> 1024 lines of 64 chars
+
+const HELPER_PATH = '/tmp/orca-tex-studio-helper-v2.py'
+
+// Self-contained Python 3 helper executed on the remote workspace host (e.g., Linux server)
+export const REMOTE_HELPER_PY = String.raw`#!/usr/bin/env python3
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".orca", ".texnote", ".venv", "venv",
+    "node_modules", "__pycache__", "dist", "build", "results",
+    "results_remote", "checkpoints", "wandb", "data", "datasets",
+}
+
+def strip_comments(text: str) -> str:
+    return "\n".join(re.sub(r"(^|[^\\])%.*", r"\1", ln) for ln in text.splitlines())
+
+def target_stem(target: str) -> str:
+    base = os.path.basename(target)
+    return re.sub(r"\.(tex|ltx)$", "", base, flags=re.I) or "main"
+
+def assert_inside(root: str, rel: str) -> Path:
+    r = Path(root).resolve()
+    p = (r / rel).resolve()
+    if p != r and r not in p.parents:
+        raise ValueError("Path escapes project directory")
+    return p
+
+def read_saved_target(project_dir: str):
+    try:
+        d = json.loads((Path(project_dir) / ".texnote" / "target.json").read_text("utf-8"))
+        t = d.get("target")
+        return t.strip() if isinstance(t, str) and t.strip() else None
+    except Exception:
+        return None
+
+def write_saved_target(project_dir: str, target: str):
+    d = Path(project_dir) / ".texnote"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "target.json").write_text(json.dumps({"target": target}), "utf-8")
+
+def detect_build_scripts(project_dir: str, targets: list):
+    scripts = []
+    p = Path(project_dir)
+    if (p / "build_pdf_ko.sh").is_file():
+        ko = next((t for t in targets if re.search(r"ko|kor", t, re.I)), None)
+        scripts.append({"label": "build_pdf_ko.sh", "command": "sh build_pdf_ko.sh", "forTarget": ko})
+    if (p / "build_pdf.sh").is_file():
+        mt = "main.tex" if "main.tex" in targets else (targets[0] if targets else None)
+        scripts.append({"label": "build_pdf.sh", "command": "sh build_pdf.sh", "forTarget": mt})
+    mk_path = p / "Makefile"
+    if mk_path.is_file():
+        try:
+            mk = mk_path.read_text("utf-8", errors="ignore")
+            if re.search(r"^ko\s*:", mk, re.M):
+                ko = next((t for t in targets if re.search(r"ko", t, re.I)), None)
+                scripts.append({"label": "make ko", "command": "make ko", "forTarget": ko})
+            if re.search(r"^kor\s*:", mk, re.M):
+                kor = "main.tex" if "main.tex" in targets else None
+                scripts.append({"label": "make kor", "command": "make kor", "forTarget": kor})
+            if re.search(r"^eng\s*:", mk, re.M):
+                eng = next((t for t in targets if re.search(r"eng", t, re.I)), None)
+                scripts.append({"label": "make eng", "command": "make eng", "forTarget": eng})
+            if re.search(r"^all\s*:", mk, re.M):
+                scripts.append({"label": "make all", "command": "make all", "forTarget": None})
+        except Exception:
+            pass
+    return scripts
+
+def select_build_script(scripts: list, target: str):
+    if not scripts:
+        return None
+    for s in scripts:
+        if s.get("forTarget") == target:
+            return s
+    st = target_stem(target).lower()
+    if "ko" in st:
+        for s in scripts:
+            if "ko" in s.get("label", "").lower():
+                return s
+    if "eng" in st:
+        for s in scripts:
+            if "eng" in s.get("label", "").lower():
+                return s
+    for s in scripts:
+        if not s.get("forTarget"):
+            return s
+    return scripts[0]
+
+def collect_project_files(project_dir: str, max_depth: int = 3):
+    out = []
+    root = Path(project_dir)
+    for cur, dirs, files in os.walk(root):
+        rel_cur = Path(cur).relative_to(root)
+        depth = 0 if str(rel_cur) == "." else len(rel_cur.parts)
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+        if depth >= max_depth:
+            dirs[:] = []
+        for f in files:
+            if f.startswith("."):
+                continue
+            if re.search(r"\.(tex|ltx|bib|sty|cls)$", f, re.I):
+                rel = (rel_cur / f).as_posix() if str(rel_cur) != "." else f
+                out.append(rel)
+    out.sort()
+    return out
+
+def op_discover(req):
+    ws_path = req["workspacePath"]
+    max_depth = int(req.get("maxDepth", 4))
+    root = Path(ws_path)
+    if not root.is_dir():
+        return {"projects": []}
+    by_dir = {}
+    for cur, dirs, files in os.walk(root):
+        rel_cur = Path(cur).relative_to(root)
+        depth = 0 if str(rel_cur) == "." else len(rel_cur.parts)
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+        if depth >= max_depth:
+            dirs[:] = []
+        for f in files:
+            if not re.search(r"\.(tex|ltx)$", f, re.I):
+                continue
+            full = Path(cur) / f
+            try:
+                head = full.read_bytes()[:4096].decode("utf-8", errors="ignore")
+            except Exception:
+                continue
+            if re.search(r"^\s*\\documentclass\b", strip_comments(head), re.M):
+                by_dir.setdefault(cur, set()).add(f)
+    projects = []
+    for pdir, tset in by_dir.items():
+        targets = sorted(tset, key=lambda x: (0 if x == "main.tex" else 1, x))
+        saved = read_saved_target(pdir)
+        default_target = saved if saved in targets else targets[0]
+        rel_dir = Path(pdir).relative_to(root).as_posix()
+        projects.append({
+            "projectDir": pdir,
+            "relDir": rel_dir,
+            "name": root.name if rel_dir == "." else rel_dir,
+            "targets": targets,
+            "defaultTarget": default_target,
+            "files": collect_project_files(pdir),
+            "buildScripts": detect_build_scripts(pdir, targets),
+        })
+    projects.sort(key=lambda x: x["relDir"])
+    return {"projects": projects}
+
+def op_match_document(req):
+    projects = req.get("projects", [])
+    text = req.get("text", "").replace("\r\n", "\n")
+    t_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    t_lines = {ln.strip() for ln in text.split("\n") if len(ln.strip()) >= 8}
+    best = None
+    for proj in projects:
+        pdir = proj["projectDir"]
+        targets = proj.get("targets", [])
+        default_target = proj.get("defaultTarget", "main.tex")
+        for rel in proj.get("files", []):
+            if not re.search(r"\.(tex|ltx)$", rel, re.I):
+                continue
+            try:
+                content = (Path(pdir) / rel).read_text("utf-8", errors="ignore").replace("\r\n", "\n")
+            except Exception:
+                continue
+            inferred = rel if rel in targets else default_target
+            if hashlib.sha256(content.encode("utf-8")).hexdigest() == t_hash:
+                return {"matched": True, "projectDir": pdir, "relFile": rel, "target": inferred}
+            if t_lines:
+                f_lines = [ln.strip() for ln in content.split("\n") if len(ln.strip()) >= 8]
+                if not f_lines:
+                    continue
+                overlap = sum(1 for ln in f_lines if ln in t_lines)
+                score = (2.0 * overlap) / (len(f_lines) + len(t_lines))
+                if score >= 0.45 and (best is None or score > best["score"]):
+                    best = {"projectDir": pdir, "relFile": rel, "target": inferred, "score": score}
+    if best:
+        return {"matched": True, "projectDir": best["projectDir"], "relFile": best["relFile"], "target": best["target"]}
+    return {"matched": False}
+
+def extract_headings(content: str):
+    level_map = {"chapter": 0, "section": 1, "subsection": 2, "subsubsection": 3, "paragraph": 4}
+    out = []
+    for idx, ln in enumerate(content.splitlines(), 1):
+        clean = re.sub(r"(^|[^\\])%.*", r"\1", ln)
+        m = re.search(r"\\(chapter|section|subsection|subsubsection|paragraph)\*?(?:\[[^\]]*\])?\{([^}]*)\}", clean)
+        if m:
+            out.append({"level": level_map.get(m.group(1), 1), "title": re.sub(r"\s+", " ", m.group(2)).strip(), "line": idx})
+    return out
+
+def extract_includes(content: str):
+    refs = []
+    for idx, ln in enumerate(content.splitlines(), 1):
+        clean = re.sub(r"(^|[^\\])%.*", r"\1", ln)
+        for m in re.finditer(r"\\(?:input|include|subfile)\{([^}]+)\}", clean):
+            raw = m.group(1).strip()
+            if raw and ".." not in raw:
+                refs.append((raw, idx, "tex"))
+        for m in re.finditer(r"\\(?:bibliography|addbibresource)\{([^}]+)\}", clean):
+            for part in m.group(1).split(","):
+                raw = part.strip()
+                if raw and ".." not in raw:
+                    refs.append((raw, idx, "bib"))
+    return refs
+
+def op_tree(req):
+    pdir = Path(req["projectDir"])
+    target = req["target"]
+    visited = set()
+
+    def walk(rel_path: str, is_root: bool, ref_kind: str, inc_from, inc_line, depth: int):
+        label = os.path.basename(rel_path)
+        kind = "root" if is_root else ("bib" if ref_kind == "bib" or rel_path.lower().endswith(".bib") else ("preamble" if "preamble" in label.lower() else "section"))
+        if rel_path in visited or depth > 5:
+            return {"relPath": rel_path, "label": label, "kind": kind, "exists": True, "includedFrom": inc_from, "includeLine": inc_line, "headings": [], "children": []}
+        visited.add(rel_path)
+        full = pdir / rel_path
+        exists = full.is_file()
+        content = full.read_text("utf-8", errors="ignore") if exists else ""
+        headings = extract_headings(content) if exists and ref_kind == "tex" else []
+        children = []
+        if exists and ref_kind == "tex":
+            for raw, line_no, rk in extract_includes(content):
+                norm = raw.replace("\\", "/")
+                cands = ([norm] if norm.lower().endswith(".bib") else [norm + ".bib", norm]) if rk == "bib" else ([norm] if re.search(r"\.(tex|ltx)$", norm, re.I) else [norm + ".tex", norm])
+                chosen = cands[0]
+                found = False
+                for c in cands:
+                    if (pdir / c).is_file():
+                        chosen = c
+                        found = True
+                        break
+                if rk == "bib" and not found:
+                    continue
+                children.append(walk(chosen, False, rk, rel_path, line_no, depth + 1))
+        return {"relPath": rel_path, "label": label, "kind": kind, "exists": exists, "includedFrom": inc_from, "includeLine": inc_line, "headings": headings, "children": children}
+
+    return {"tree": walk(target, True, "tex", None, None, 0)}
+
+def op_read_file(req):
+    p = assert_inside(req["projectDir"], req["relPath"])
+    content = p.read_text("utf-8", errors="replace")
+    return {"relPath": req["relPath"], "content": content, "mtimeMs": p.stat().st_mtime * 1000.0}
+
+def op_write_file(req):
+    p = assert_inside(req["projectDir"], req["relPath"])
+    p.write_text(req["content"], "utf-8")
+    return {"ok": True, "mtimeMs": p.stat().st_mtime * 1000.0}
+
+def build_path_env(custom_bin: str = ""):
+    dirs = []
+    seen = set()
+    def add(d):
+        if d and d.strip() and d.strip() not in seen:
+            seen.add(d.strip())
+            dirs.append(d.strip())
+    if custom_bin:
+        add(custom_bin)
+    for seg in os.environ.get("PATH", "").split(os.pathsep):
+        add(seg)
+    for d in ["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin", "/Library/TeX/texbin", "/opt/homebrew/bin"]:
+        add(d)
+    home = os.environ.get("HOME") or str(Path.home())
+    add(os.path.join(home, ".local", "bin"))
+    for base in ["/usr/local/texlive", "/opt/texlive", os.path.join(home, "texlive")]:
+        if os.path.isdir(base):
+            for y in os.listdir(base):
+                bdir = os.path.join(base, y, "bin")
+                if os.path.isdir(bdir):
+                    for arch in os.listdir(bdir):
+                        add(os.path.join(bdir, arch))
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join(dirs)
+    env["HOME"] = home
+    env["max_print_line"] = "10000"
+    env.setdefault("TEXMFVAR", "/tmp/texmf-var")
+    env.setdefault("TEXMFCACHE", "/tmp/texmf-cache")
+    env.setdefault("XDG_CACHE_HOME", "/tmp/cache")
+    return env
+
+def detect_engine(tex_source: str, work_dir: str, configured: str) -> str:
+    if configured and configured not in ("auto", "script"):
+        return configured
+    first = "\n".join(tex_source.splitlines()[:20])
+    m = re.search(r"^\s*%\s*!TEX\s+(?:TS-)?program\s*=\s*(\w+)", first, re.I | re.M)
+    if m and m.group(1).lower() in ("pdflatex", "lualatex", "xelatex", "latexmk"):
+        return m.group(1).lower()
+    before_doc = tex_source.split(r"\begin{document}")[0]
+    extra = []
+    for inc in re.finditer(r"\\(?:input|include)\{([^}]+)\}", strip_comments(before_doc)):
+        ref = inc.group(1).strip()
+        if not ref or ".." in ref:
+            continue
+        for cand in ([ref] if ref.endswith(".tex") else [ref + ".tex", ref]):
+            fp = Path(work_dir) / cand
+            if fp.is_file():
+                extra.append(fp.read_text("utf-8", errors="ignore")[:16384])
+                break
+    combined = strip_comments(tex_source + "\n" + "\n".join(extra))
+    if re.search(r"\\usepackage(?:\[[^\]]*\])?\{(?:kotex|fontspec|luacode|unicode-math|xeCJK)\}", combined) or re.search(r"\\set(?:main|sans|mono)(?:hangul)?font\b", combined):
+        return "lualatex"
+    if re.search(r"[\uAC00-\uD7A3]", combined) and not re.search(r"\\usepackage(?:\[[^\]]*\])?\{CJKutf8\}", combined):
+        return "lualatex"
+    return "pdflatex"
+
+def parse_diagnostics(log_text: str):
+    diags = []
+    seen = set()
+    lines = log_text.splitlines()
+    for i, ln in enumerate(lines):
+        m = re.match(r"^(?:\./)?([^\s:]+\.(?:tex|ltx|sty|cls|bbl)):(\d+):\s*(.+)$", ln)
+        if m:
+            k = f"e:{m.group(1)}:{m.group(2)}:{m.group(3).strip()}"
+            if k not in seen:
+                seen.add(k)
+                diags.append({"file": m.group(1), "line": int(m.group(2)), "severity": "error", "message": m.group(3).strip()})
+            continue
+        if ln.startswith("! "):
+            msg = ln[2:].strip()
+            lnum = None
+            for j in range(i + 1, min(i + 5, len(lines))):
+                lm = re.match(r"^l\.(\d+)\b", lines[j])
+                if lm:
+                    lnum = int(lm.group(1))
+                    break
+            k = f"e::{lnum}:{msg}"
+            if k not in seen:
+                seen.add(k)
+                diags.append({"file": "", "line": lnum, "severity": "error", "message": msg})
+            continue
+        wm = re.match(r"^(?:LaTeX|Package\s+\S+)\s+Warning:\s*(.+)$", ln)
+        if wm:
+            msg = wm.group(1).strip()
+            lm = re.search(r"input line (\d+)", msg)
+            lnum = int(lm.group(1)) if lm else None
+            k = f"w:{lnum}:{msg}"
+            if k not in seen:
+                seen.add(k)
+                diags.append({"file": "", "line": lnum, "severity": "warning", "message": msg})
+    return diags[:80]
+
+def prepare_shadow(project_dir: str, rel_path: str, content: str) -> str:
+    key = hashlib.sha1(project_dir.encode("utf-8")).hexdigest()[:12]
+    shadow = Path(tempfile.gettempdir()) / "orca-tex-studio-shadow" / key
+    shadow.mkdir(parents=True, exist_ok=True)
+    segs = [s for s in rel_path.replace("\\", "/").split("/") if s]
+    top = segs[0]
+    for entry in os.listdir(project_dir):
+        if entry in (".texnote", ".git", top):
+            continue
+        src = os.path.join(project_dir, entry)
+        dst = shadow / entry
+        if dst.is_symlink() and os.readlink(dst) == src:
+            continue
+        if dst.exists() or dst.is_symlink():
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+        os.symlink(src, dst)
+    cur_src = Path(project_dir)
+    cur_dst = shadow
+    for i in range(len(segs) - 1):
+        seg = segs[i]
+        cur_src = cur_src / seg
+        cur_dst = cur_dst / seg
+        if cur_dst.is_symlink():
+            cur_dst.unlink()
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        nxt = segs[i + 1]
+        for sub in os.listdir(cur_src):
+            if sub == nxt:
+                continue
+            s_src = str(cur_src / sub)
+            s_dst = cur_dst / sub
+            if s_dst.is_symlink() and os.readlink(s_dst) == s_src:
+                continue
+            if s_dst.exists() or s_dst.is_symlink():
+                if s_dst.is_dir() and not s_dst.is_symlink():
+                    shutil.rmtree(s_dst)
+                else:
+                    s_dst.unlink()
+            os.symlink(s_src, s_dst)
+    final_p = shadow.joinpath(*segs)
+    if final_p.is_symlink():
+        final_p.unlink()
+    final_p.write_text(content, "utf-8")
+    return str(shadow)
+
+def pdf_info(work_dir: str, target: str):
+    pdf_p = Path(work_dir) / (target_stem(target) + ".pdf")
+    if not pdf_p.is_file():
+        return {"exists": False, "pdfPath": str(pdf_p), "size": 0, "mtimeMs": 0, "hash": None}
+    raw = pdf_p.read_bytes()
+    return {"exists": True, "pdfPath": str(pdf_p), "size": len(raw), "mtimeMs": pdf_p.stat().st_mtime * 1000.0, "hash": hashlib.sha256(raw).hexdigest()}
+
+def op_compile(req):
+    t0 = time.time()
+    project_dir = req["projectDir"]
+    target = req["target"]
+    configured = req.get("engine") or "auto"
+    custom_bin = req.get("customBinDir") or ""
+    overlay = req.get("overlay")
+    is_shadow = bool(overlay)
+    work_dir = prepare_shadow(project_dir, overlay["relPath"], overlay["content"]) if overlay else project_dir
+    env = build_path_env(custom_bin)
+    stem = target_stem(target)
+
+    if configured == "script":
+        scripts = detect_build_scripts(project_dir, [target])
+        chosen = select_build_script(scripts, target)
+        if not chosen:
+            return {"ok": False, "projectDir": project_dir, "workDir": project_dir, "target": target, "engine": "script", "pdfPath": None, "hasPdf": False, "pdfSize": 0, "pdfMtimeMs": 0, "pdfHash": None, "durationMs": int((time.time() - t0) * 1000), "isShadow": False, "diagnostics": [], "logTail": "", "error": "No Makefile or build_pdf*.sh found."}
+        proc = subprocess.run(["sh", "-c", chosen["command"]], cwd=project_dir, env=env, capture_output=True, text=True, timeout=180)
+        log = f"$ {chosen['command']}\n{proc.stdout}\n{proc.stderr}"
+        info = pdf_info(project_dir, target)
+        diags = parse_diagnostics(log)
+        ok = proc.returncode == 0 and info["exists"]
+        return {"ok": ok, "projectDir": project_dir, "workDir": project_dir, "target": target, "engine": chosen["label"], "pdfPath": info["pdfPath"] if info["exists"] else None, "hasPdf": info["exists"], "pdfSize": info["size"], "pdfMtimeMs": info["mtimeMs"], "pdfHash": info["hash"], "durationMs": int((time.time() - t0) * 1000), "isShadow": False, "diagnostics": diags, "logTail": "\n".join(log.splitlines()[-60:]), "error": None if ok else (next((d["message"] for d in diags if d["severity"] == "error"), None) or f"Script exited with code {proc.returncode}")}
+
+    tex_path = Path(work_dir) / target
+    if not tex_path.is_file():
+        return {"ok": False, "projectDir": project_dir, "workDir": work_dir, "target": target, "engine": configured, "pdfPath": None, "hasPdf": False, "pdfSize": 0, "pdfMtimeMs": 0, "pdfHash": None, "durationMs": int((time.time() - t0) * 1000), "isShadow": is_shadow, "diagnostics": [], "logTail": "", "error": f"Cannot read {target}"}
+    tex_source = tex_path.read_text("utf-8", errors="ignore")
+    engine = detect_engine(tex_source, work_dir, configured)
+
+    def run_cmd(cmd_args):
+        exe = shutil.which(cmd_args[0], path=env["PATH"])
+        if not exe:
+            return 127, "", f"Cannot find '{cmd_args[0]}' on remote host ({sys.platform}). PATH={env['PATH']}"
+        p = subprocess.run([exe] + cmd_args[1:], cwd=work_dir, env=env, capture_output=True, text=True, timeout=150)
+        return p.returncode, p.stdout, p.stderr
+
+    combined = ""
+    if engine == "latexmk":
+        code, out, err = run_cmd(["latexmk", "-pdf", "-synctex=1", "-interaction=nonstopmode", "-file-line-error", target])
+        combined = out + "\n" + err
+    else:
+        args = [engine, "-synctex=1", "-interaction=nonstopmode", "-file-line-error", target]
+        code, out, err = run_cmd(args)
+        combined += out + "\n" + err
+        if code != 127:
+            aux_p = Path(work_dir) / (stem + ".aux")
+            bbl_p = Path(work_dir) / (stem + ".bbl")
+            aux = aux_p.read_text("utf-8", errors="ignore") if aux_p.is_file() else ""
+            has_bib = bool(re.search(r"\\bibdata\{", aux) and re.search(r"\\citation\{", aux))
+            need_rerun = bool(re.search(r"Rerun to get cross-references right|Label\(s\) may have changed|Citation .* undefined", out, re.I))
+            if has_bib and (not bbl_p.is_file() or re.search(r"Citation .* undefined", out, re.I)):
+                _, bo, be = run_cmd(["bibtex", stem])
+                combined += "\n--- bibtex ---\n" + bo + "\n" + be
+                need_rerun = True
+            if need_rerun:
+                code, out2, err2 = run_cmd(args)
+                combined += "\n--- pass 2 ---\n" + out2 + "\n" + err2
+                if re.search(r"Rerun to get cross-references right|Label\(s\) may have changed", out2, re.I):
+                    code, out3, err3 = run_cmd(args)
+                    combined += "\n--- pass 3 ---\n" + out3 + "\n" + err3
+
+    info = pdf_info(work_dir, target)
+    diags = parse_diagnostics(combined)
+    ok = code == 0 and info["exists"]
+    if ok and not is_shadow and info["hash"]:
+        try:
+            td = Path(project_dir) / ".texnote"
+            td.mkdir(parents=True, exist_ok=True)
+            bp = td / "build.json"
+            bd = json.loads(bp.read_text("utf-8")) if bp.is_file() else {}
+            tmap = bd.get("targets") if isinstance(bd.get("targets"), dict) else {}
+            tmap[target] = {"revision": info["hash"], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            bd["targets"] = tmap
+            bp.write_text(json.dumps(bd), "utf-8")
+        except Exception:
+            pass
+    return {
+        "ok": ok, "projectDir": project_dir, "workDir": work_dir, "target": target,
+        "engine": engine, "pdfPath": info["pdfPath"] if info["exists"] else None,
+        "hasPdf": info["exists"], "pdfSize": info["size"], "pdfMtimeMs": info["mtimeMs"],
+        "pdfHash": info["hash"], "durationMs": int((time.time() - t0) * 1000),
+        "isShadow": is_shadow, "diagnostics": diags,
+        "logTail": "\n".join(combined.splitlines()[-60:]),
+        "error": None if ok else (next((d["message"] for d in diags if d["severity"] == "error"), None) or f"{engine} exited with code {code}"),
+    }
+
+def op_pdf_meta(req):
+    work_dir = req.get("workDir") or req["projectDir"]
+    project_dir = req["projectDir"]
+    target = req["target"]
+    chunk_size = int(req.get("chunkSize", 49152))
+    info = pdf_info(work_dir, target)
+    is_shadow = work_dir != project_dir
+    if not info["exists"] and is_shadow:
+        info = pdf_info(project_dir, target)
+        is_shadow = False
+    total_chunks = (info["size"] + chunk_size - 1) // chunk_size if info["exists"] else 0
+    return {
+        "exists": info["exists"], "projectDir": project_dir, "target": target,
+        "pdfPath": info["pdfPath"] if info["exists"] else None, "size": info["size"],
+        "mtimeMs": info["mtimeMs"], "hash": info["hash"], "chunkSize": chunk_size,
+        "totalChunks": total_chunks, "isShadow": is_shadow,
+    }
+
+def op_pdf_chunk(req):
+    work_dir = req.get("workDir") or req["projectDir"]
+    project_dir = req["projectDir"]
+    target = req["target"]
+    idx = max(0, int(req.get("index", 0)))
+    chunk_size = max(8192, min(49152, int(req.get("chunkSize", 49152))))
+    pdf_p = Path(work_dir) / (target_stem(target) + ".pdf")
+    if not pdf_p.is_file():
+        pdf_p = Path(project_dir) / (target_stem(target) + ".pdf")
+    with open(pdf_p, "rb") as f:
+        f.seek(idx * chunk_size)
+        data = f.read(chunk_size)
+    return {"index": idx, "dataBase64": base64.b64encode(data).decode("ascii"), "byteLength": len(data)}
+
+def op_synctex_edit(req):
+    work_dir = req.get("workDir") or req["projectDir"]
+    project_dir = req["projectDir"]
+    target = req["target"]
+    env = build_path_env(req.get("customBinDir") or "")
+    exe = shutil.which("synctex", path=env["PATH"])
+    if not exe:
+        return {"found": False, "path": None, "relPath": None, "line": None, "column": None}
+    pdf_p = str(Path(work_dir) / (target_stem(target) + ".pdf"))
+    p = subprocess.run([exe, "edit", "-o", f"{int(req['page'])}:{float(req['xPt']):.2f}:{float(req['yPt']):.2f}:{pdf_p}"], cwd=work_dir, env=env, capture_output=True, text=True, timeout=5)
+    im = re.search(r"^Input:(.+)$", p.stdout, re.M)
+    lm = re.search(r"^Line:(\d+)$", p.stdout, re.M)
+    cm = re.search(r"^Column:(-?\d+)$", p.stdout, re.M)
+    if not im or not lm:
+        return {"found": False, "path": None, "relPath": None, "line": None, "column": None}
+    resolved = im.group(1).strip()
+    if work_dir != project_dir and resolved.startswith(work_dir):
+        resolved = os.path.join(project_dir, os.path.relpath(resolved, work_dir))
+    rel = os.path.relpath(resolved, project_dir).replace("\\", "/")
+    if rel.startswith(".."):
+        rel = os.path.basename(resolved)
+    return {"found": True, "path": resolved, "relPath": rel, "line": max(1, int(lm.group(1))), "column": int(cm.group(1)) if cm else None}
+
+def op_synctex_view(req):
+    work_dir = req.get("workDir") or req["projectDir"]
+    target = req["target"]
+    env = build_path_env(req.get("customBinDir") or "")
+    exe = shutil.which("synctex", path=env["PATH"])
+    if not exe:
+        return {"found": False, "page": None, "x": None, "y": None, "w": None, "h": None}
+    pdf_p = str(Path(work_dir) / (target_stem(target) + ".pdf"))
+    tex_p = str(Path(work_dir) / req["relFile"])
+    p = subprocess.run([exe, "view", "-i", f"{int(req['line'])}:{int(req.get('column', 1))}:{tex_p}", "-o", pdf_p], cwd=work_dir, env=env, capture_output=True, text=True, timeout=5)
+    pm = re.search(r"^Page:(\d+)$", p.stdout, re.M)
+    if not pm:
+        return {"found": False, "page": None, "x": None, "y": None, "w": None, "h": None}
+    def fval(pat):
+        m = re.search(pat, p.stdout, re.M)
+        return float(m.group(1)) if m else None
+    return {"found": True, "page": int(pm.group(1)), "x": fval(r"^h:([\d.-]+)$"), "y": fval(r"^v:([\d.-]+)$"), "w": fval(r"^W:([\d.-]+)$"), "h": fval(r"^H:([\d.-]+)$")}
+
+def op_notes_read(req):
+    pdir = Path(req["projectDir"])
+    stem = target_stem(req["target"])
+    jname = "notes.json" if stem == "main" else f"notes-{stem}.json"
+    mname = "notes.md" if stem == "main" else f"notes-{stem}.md"
+    jp = pdir / ".texnote" / jname
+    notes = []
+    if jp.is_file():
+        try:
+            d = json.loads(jp.read_text("utf-8"))
+            if isinstance(d, list):
+                notes = d
+        except Exception:
+            notes = []
+    return {"notes": notes, "relMdPath": f".texnote/{mname}", "mdPath": str(pdir / ".texnote" / mname)}
+
+def op_notes_write(req):
+    pdir = Path(req["projectDir"])
+    stem = target_stem(req["target"])
+    jname = "notes.json" if stem == "main" else f"notes-{stem}.json"
+    mname = "notes.md" if stem == "main" else f"notes-{stem}.md"
+    td = pdir / ".texnote"
+    td.mkdir(parents=True, exist_ok=True)
+    (td / jname).write_text(req["jsonContent"], "utf-8")
+    (td / mname).write_text(req["mdContent"], "utf-8")
+    return {"ok": True, "relMdPath": f".texnote/{mname}", "mdPath": str(td / mname)}
+
+def op_write_target(req):
+    write_saved_target(req["projectDir"], req["target"])
+    return {"ok": True}
+
+OPS = {
+    "discover": op_discover,
+    "matchDocument": op_match_document,
+    "tree": op_tree,
+    "readFile": op_read_file,
+    "writeFile": op_write_file,
+    "compile": op_compile,
+    "pdfMeta": op_pdf_meta,
+    "pdfChunk": op_pdf_chunk,
+    "synctexEdit": op_synctex_edit,
+    "synctexView": op_synctex_view,
+    "notesRead": op_notes_read,
+    "notesWrite": op_notes_write,
+    "writeTarget": op_write_target,
+}
+
+def main():
+    req_id = sys.argv[1] if len(sys.argv) > 1 else "0"
+    raw_in = sys.stdin.read()
+    clean_b64 = re.sub(r"\s+", "", raw_in)
+    try:
+        req = json.loads(base64.b64decode(clean_b64).decode("utf-8"))
+        fn = OPS.get(req.get("op"))
+        if not fn:
+            resp = {"ok": False, "error": f"Unknown op: {req.get('op')}"}
+        else:
+            resp = {"ok": True, "result": fn(req)}
+    except Exception as e:
+        resp = {"ok": False, "error": str(e)}
+    out_b64 = base64.b64encode(json.dumps(resp, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    sys.stdout.write(f"\n<<<TS_B_{req_id}>>>\n")
+    for i in range(0, len(out_b64), 64):
+        sys.stdout.write(out_b64[i:i+64] + "\n")
+    sys.stdout.write(f"<<<TS_E_{req_id}>>>\n")
+    sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()
+`
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g
+
+function stripAnsi(s: string): string {
+  return s.replace(ANSI_RE, '')
+}
+
+function wrapLines(str: string, width = 72): string {
+  const chunks: string[] = []
+  for (let i = 0; i < str.length; i += width) {
+    chunks.push(str.slice(i, i + width))
+  }
+  return chunks.join('\n')
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+export class RemoteWorkspaceBridge {
+  private readonly orca: OrcaWorkerApi
+  private terminalByWorkspace = new Map<string, string>()
+  private queue: Promise<unknown> = Promise.resolve()
+
+  constructor(orca: OrcaWorkerApi) {
+    this.orca = orca
+  }
+
+  private async ensureTerminal(workspaceId: string): Promise<string> {
+    const existing = this.terminalByWorkspace.get(workspaceId)
+    if (existing) {
+      try {
+        await this.orca.host.call('terminal.read', { terminalId: existing, maxLines: 5 })
+        return existing
+      } catch {
+        this.terminalByWorkspace.delete(workspaceId)
+      }
+    }
+
+    const created = await this.orca.host.call('terminal.create', {
+      workspaceId,
+      title: 'TeX Studio Remote Helper'
+    })
+    const terminalId = created.terminalId
+    this.terminalByWorkspace.set(workspaceId, terminalId)
+
+    // Allow shell prompt to settle, then upload helper script in <=72-char base64 lines
+    await sleep(350)
+    const bootMarker = `__TS_BOOT_${crypto.randomBytes(4).toString('hex')}__`
+    const helperB64 = wrapLines(Buffer.from(REMOTE_HELPER_PY, 'utf8').toString('base64'), 72)
+    const uploadCmd = [
+      `base64 -d <<'__TS_HELPER_EOF__' > ${HELPER_PATH}`,
+      helperB64,
+      `__TS_HELPER_EOF__`,
+      `echo ${bootMarker}`
+    ].join('\n')
+
+    await this.orca.host.call('terminal.sendText', {
+      terminalId,
+      text: uploadCmd,
+      enter: true
+    })
+
+    const deadline = Date.now() + 15_000
+    while (Date.now() < deadline) {
+      await sleep(120)
+      const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 40 })
+      const joined = stripAnsi((read.lines || []).join('\n'))
+      if (joined.includes(bootMarker)) {
+        return terminalId
+      }
+    }
+    throw new Error('Timed out initializing TeX Studio remote helper terminal')
+  }
+
+  call<T = unknown>(
+    workspaceId: string,
+    op: string,
+    payload: Record<string, unknown>,
+    timeoutMs = 150_000
+  ): Promise<T> {
+    const run = async (): Promise<T> => {
+      const terminalId = await this.ensureTerminal(workspaceId)
+      const reqId = crypto.randomBytes(5).toString('hex')
+      const startMarker = `<<<TS_B_${reqId}>>>`
+      const endMarker = `<<<TS_E_${reqId}>>>`
+      const reqB64 = wrapLines(
+        Buffer.from(JSON.stringify({ op, ...payload }), 'utf8').toString('base64'),
+        72
+      )
+      const cmd = [
+        `python3 ${HELPER_PATH} ${reqId} <<'__TS_REQ_${reqId}__'`,
+        reqB64,
+        `__TS_REQ_${reqId}__`
+      ].join('\n')
+
+      await this.orca.host.call('terminal.sendText', {
+        terminalId,
+        text: cmd,
+        enter: true
+      })
+
+      const deadline = Date.now() + timeoutMs
+      let pollMs = 80
+      while (Date.now() < deadline) {
+        await sleep(pollMs)
+        pollMs = Math.min(260, pollMs + 25)
+        const read = await this.orca.host.call('terminal.read', {
+          terminalId,
+          maxLines: 2000
+        })
+        const joined = stripAnsi((read.lines || []).join('\n'))
+        const endIdx = joined.lastIndexOf(endMarker)
+        if (endIdx < 0) continue
+        const startIdx = joined.lastIndexOf(startMarker, endIdx)
+        if (startIdx < 0) continue
+        const b64Body = joined
+          .slice(startIdx + startMarker.length, endIdx)
+          .replace(/\s+/g, '')
+        const parsed = JSON.parse(Buffer.from(b64Body, 'base64').toString('utf8')) as {
+          ok: boolean
+          result?: T
+          error?: string
+        }
+        if (!parsed.ok) {
+          throw new Error(parsed.error || `Remote op ${op} failed`)
+        }
+        return parsed.result as T
+      }
+      throw new Error(`Remote op '${op}' timed out after ${Math.round(timeoutMs / 1000)}s`)
+    }
+
+    const next = this.queue.then(run, run)
+    this.queue = next.catch(() => {})
+    return next
+  }
+
+  async dispose(): Promise<void> {
+    const entries = Array.from(this.terminalByWorkspace.values())
+    this.terminalByWorkspace.clear()
+    for (const terminalId of entries) {
+      try {
+        await this.orca.host.call('terminal.close', { terminalId })
+      } catch {
+        // ignore
+      }
+    }
+  }
+}

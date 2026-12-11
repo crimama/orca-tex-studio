@@ -1,9 +1,12 @@
+import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { detectEngine, parseLatexDiagnostics, resolveTexBinary } from './compiler'
+import { REMOTE_HELPER_PY } from './remote'
 import { formatNotesForAi, getNotesPaths, readNotes, writeNotes } from './texnote'
+import { buildTexDocumentTree, detectBuildScripts, selectBuildScriptForTarget } from './tree'
 import * as main from './worker'
 
 test('detectEngine chooses lualatex for kotex/fontspec, included preambles, and Korean text', () => {
@@ -255,6 +258,105 @@ test('worker discovers TeX project, compiles PDF, serves chunks, and sends notes
     } finally {
       await worker.deactivate()
     }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('buildTexDocumentTree recursively links \\input files and extracts section headings', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-tree-'))
+  try {
+    await fs.mkdir(path.join(tmpDir, 'sec_ko'), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, 'tables_ko'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmpDir, 'main_ko.tex'),
+      [
+        '\\documentclass{article}',
+        '\\input{preamble_ko}',
+        '\\begin{document}',
+        '\\input{sec_ko/1_intro}',
+        '\\bibliography{main}',
+        '\\end{document}'
+      ].join('\n'),
+      'utf8'
+    )
+    await fs.writeFile(path.join(tmpDir, 'preamble_ko.tex'), '\\usepackage{kotex}\n', 'utf8')
+    await fs.writeFile(
+      path.join(tmpDir, 'sec_ko/1_intro.tex'),
+      '\\section{서론}\n\\subsection{배경}\n\\input{tables_ko/t1}\n',
+      'utf8'
+    )
+    await fs.writeFile(path.join(tmpDir, 'tables_ko/t1.tex'), '% table 1\n', 'utf8')
+    await fs.writeFile(path.join(tmpDir, 'main.bib'), '@article{a, title={A}}\n', 'utf8')
+    await fs.writeFile(path.join(tmpDir, 'build_pdf_ko.sh'), '#!/bin/sh\necho ok\n', 'utf8')
+
+    const tree = await buildTexDocumentTree(tmpDir, 'main_ko.tex')
+    assert.equal(tree.relPath, 'main_ko.tex')
+    assert.equal(tree.kind, 'root')
+    assert.equal(tree.children.length, 3)
+    assert.equal(tree.children[0].relPath, 'preamble_ko.tex')
+    assert.equal(tree.children[0].kind, 'preamble')
+    assert.equal(tree.children[1].relPath, 'sec_ko/1_intro.tex')
+    assert.equal(tree.children[1].headings.length, 2)
+    assert.equal(tree.children[1].headings[0].title, '서론')
+    assert.equal(tree.children[1].children[0].relPath, 'tables_ko/t1.tex')
+    assert.equal(tree.children[2].relPath, 'main.bib')
+    assert.equal(tree.children[2].kind, 'bib')
+
+    const scripts = await detectBuildScripts(tmpDir, ['main_ko.tex'])
+    const chosen = selectBuildScriptForTarget(scripts, 'main_ko.tex')
+    assert.equal(chosen?.label, 'build_pdf_ko.sh')
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('REMOTE_HELPER_PY handles discover, tree, compile, pdfMeta, pdfChunk, and notes on remote Linux host', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-remote-py-'))
+  try {
+    const helperPath = path.join(tmpDir, 'helper.py')
+    await fs.writeFile(helperPath, REMOTE_HELPER_PY, 'utf8')
+    const projDir = path.join(tmpDir, 'paper')
+    await fs.mkdir(path.join(projDir, 'sec'), { recursive: true })
+    await fs.writeFile(
+      path.join(projDir, 'main.tex'),
+      '\\documentclass{article}\n\\begin{document}\n\\input{sec/intro}\n\\end{document}\n',
+      'utf8'
+    )
+    await fs.writeFile(path.join(projDir, 'sec/intro.tex'), '\\section{Intro}\nHello remote!\n', 'utf8')
+
+    const runHelper = (req: Record<string, unknown>) => {
+      const b64In = Buffer.from(JSON.stringify(req), 'utf8').toString('base64')
+      const res = spawnSync('python3', [helperPath, 'test1'], {
+        input: b64In,
+        encoding: 'utf8'
+      })
+      assert.equal(res.status, 0, res.stderr)
+      const m = res.stdout.match(/<<<TS_B_test1>>>([\s\S]*?)<<<TS_E_test1>>>/)
+      assert.ok(m, `Missing response markers in: ${res.stdout}`)
+      const parsed = JSON.parse(Buffer.from(m[1].replace(/\s+/g, ''), 'base64').toString('utf8'))
+      assert.equal(parsed.ok, true, parsed.error)
+      return parsed.result
+    }
+
+    const disc = runHelper({ op: 'discover', workspacePath: tmpDir })
+    assert.equal(disc.projects.length, 1)
+    assert.equal(disc.projects[0].targets[0], 'main.tex')
+
+    const treeRes = runHelper({ op: 'tree', projectDir: projDir, target: 'main.tex' })
+    assert.equal(treeRes.tree.children[0].relPath, 'sec/intro.tex')
+    assert.equal(treeRes.tree.children[0].headings[0].title, 'Intro')
+
+    const comp = runHelper({ op: 'compile', projectDir: projDir, target: 'main.tex', engine: 'pdflatex' })
+    assert.equal(comp.ok, true)
+    assert.equal(comp.hasPdf, true)
+
+    const meta = runHelper({ op: 'pdfMeta', projectDir: projDir, target: 'main.tex', chunkSize: 49152 })
+    assert.equal(meta.exists, true)
+    assert.ok(meta.totalChunks >= 1)
+
+    const chunk = runHelper({ op: 'pdfChunk', projectDir: projDir, target: 'main.tex', index: 0, chunkSize: 49152 })
+    assert.equal(Buffer.from(chunk.dataBase64, 'base64').subarray(0, 4).toString('ascii'), '%PDF')
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true })
   }

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tex-studio",
   "name": "TeX Studio",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Live LaTeX editing, compilation, PDF preview with SyncTeX, .texnote-compatible highlights & comments, and direct handoff to running AI CLI sessions (Codex, AGY, Claude).",
   "author": {
     "name": "crimama",
@@ -24,6 +24,7 @@
     { "kind": "agent:read" },
     { "kind": "agent:launch" },
     { "kind": "terminal:send" },
+    { "kind": "terminal:read" },
     { "kind": "notifications:show" },
     { "kind": "storage:own" },
     { "kind": "settings:own" }
@@ -91,8 +92,15 @@
         "description": "Compiler used to build PDFs. Auto detects kotex/fontspec (lualatex) vs standard pdfLaTeX.",
         "type": "string",
         "default": "auto",
-        "enum": ["auto", "pdflatex", "lualatex", "xelatex", "latexmk"],
-        "enumLabels": ["Auto-detect", "pdfLaTeX", "LuaLaTeX", "XeLaTeX", "latexmk"]
+        "enum": ["auto", "script", "pdflatex", "lualatex", "xelatex", "latexmk"],
+        "enumLabels": [
+          "Auto-detect (with SyncTeX)",
+          "Project script (Makefile / build_pdf.sh)",
+          "pdfLaTeX",
+          "LuaLaTeX",
+          "XeLaTeX",
+          "latexmk"
+        ]
       },
       {
         "key": "texBinDir",

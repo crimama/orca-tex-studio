@@ -11,15 +11,20 @@ import {
   syncTexToPdf
 } from './compiler'
 import type {
+  CompileResult,
   HighlightColor,
   LiveAgentSession,
   NormRect,
   NoteSource,
   PdfMeta,
+  SyncEditResult,
+  SyncViewResult,
+  TexDocNode,
   TexNote,
   TexProject,
   WorkspaceState
 } from './protocol'
+import { REMOTE_PDF_CHUNK_SIZE, RemoteWorkspaceBridge } from './remote'
 import {
   appendSentRecord,
   formatNotesForAi,
@@ -27,20 +32,25 @@ import {
   getNotesPaths,
   getTargetStem,
   readNotes,
+  renderNotesMarkdown,
   writeNotes,
   writeSavedTarget
 } from './texnote'
+import { buildTexDocumentTree } from './tree'
 
-const PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, well under 1 MiB RPC cap
+const LOCAL_PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, safely under 1 MiB RPC cap
 
 type ActiveSelection = {
   projectDir: string
   target: string
 }
 
+let remoteBridge: RemoteWorkspaceBridge | null = null
 let activeWorkspaceId: string | null = null
 let activeWorkspaceName: string | null = null
 let activeWorkspacePath: string | null = null
+let activeHostId: string | null = null
+let activeIsRemote = false
 let activeBranch: string | null = null
 let cachedProjects: TexProject[] = []
 let activeProjectDir: string | null = null
@@ -71,6 +81,10 @@ function assertInside(rootDir: string, relPath: string): string {
     throw err
   }
   return resolved
+}
+
+function isRemoteReady(): boolean {
+  return Boolean(activeIsRemote && activeWorkspaceId && remoteBridge)
 }
 
 async function readPluginSettings(orca: OrcaWorkerApi): Promise<WorkspaceState['settings']> {
@@ -147,6 +161,7 @@ async function listLiveAgentsAndTerminals(
     }
     for (const t of terminals) {
       if (!t.id || seenTerminalIds.has(t.id)) continue
+      if (t.title === 'TeX Studio Remote Helper') continue
       seenTerminalIds.add(t.id)
       sessions.push({
         terminalId: t.id,
@@ -165,6 +180,45 @@ async function listLiveAgentsAndTerminals(
   return sessions
 }
 
+async function readNotesAny(projectDir: string, target: string): Promise<{
+  notes: TexNote[]
+  relMdPath: string
+  mdPath: string
+}> {
+  if (isRemoteReady()) {
+    const res = await remoteBridge!.call<{ notes: TexNote[]; relMdPath: string; mdPath: string }>(
+      activeWorkspaceId!,
+      'notesRead',
+      { projectDir, target }
+    )
+    return {
+      notes: Array.isArray(res.notes) ? res.notes : [],
+      relMdPath: res.relMdPath || getNotesPaths(projectDir, target).relMdPath,
+      mdPath: res.mdPath || getNotesPaths(projectDir, target).mdPath
+    }
+  }
+  const notes = await readNotes(projectDir, target)
+  const paths = getNotesPaths(projectDir, target)
+  return { notes, relMdPath: paths.relMdPath, mdPath: paths.mdPath }
+}
+
+async function writeNotesAny(
+  projectDir: string,
+  target: string,
+  notes: TexNote[]
+): Promise<{ relMdPath: string; mdPath: string }> {
+  if (isRemoteReady()) {
+    const jsonContent = JSON.stringify(notes, null, 2) + '\n'
+    const mdContent = renderNotesMarkdown(target, notes)
+    return await remoteBridge!.call<{ relMdPath: string; mdPath: string }>(
+      activeWorkspaceId!,
+      'notesWrite',
+      { projectDir, target, jsonContent, mdContent }
+    )
+  }
+  return await writeNotes(projectDir, target, notes)
+}
+
 async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
   try {
     const ctx = await orca.host.call('workspace.readContext', {})
@@ -178,17 +232,32 @@ async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
       matched = workspaces.find((w) => w.name === ctx.displayName)
     }
     if (!matched && workspaces.length > 0) {
-      matched = workspaces.find((w) => !w.hostId || w.hostId === 'local') || workspaces[0]
+      matched = workspaces[0]
     }
 
-    const prevPath = activeWorkspacePath
+    const prevKey = `${activeWorkspaceId}:${activeWorkspacePath}`
     activeWorkspaceId = ctx?.workspaceId || matched?.id || null
     activeWorkspaceName = ctx?.displayName || matched?.name || null
     activeWorkspacePath = matched?.path || null
+    activeHostId = matched?.hostId ?? null
     activeBranch = ctx?.branch || matched?.branch || null
+    activeIsRemote = Boolean(
+      activeWorkspacePath &&
+        ((activeHostId && activeHostId !== 'local') || !fs.existsSync(activeWorkspacePath))
+    )
 
-    if (activeWorkspacePath && (activeWorkspacePath !== prevPath || cachedProjects.length === 0)) {
-      cachedProjects = await discoverTexProjects(activeWorkspacePath)
+    const nextKey = `${activeWorkspaceId}:${activeWorkspacePath}`
+    if (activeWorkspacePath && (nextKey !== prevKey || cachedProjects.length === 0)) {
+      if (isRemoteReady()) {
+        const res = await remoteBridge!.call<{ projects: TexProject[] }>(
+          activeWorkspaceId!,
+          'discover',
+          { workspacePath: activeWorkspacePath }
+        )
+        cachedProjects = res.projects || []
+      } else {
+        cachedProjects = await discoverTexProjects(activeWorkspacePath)
+      }
       await restoreActiveSelection(orca)
     } else if (!activeWorkspacePath) {
       cachedProjects = []
@@ -229,7 +298,11 @@ async function restoreActiveSelection(orca: OrcaWorkerApi): Promise<void> {
         ? activeTarget
         : matchedProj.defaultTarget
 
-  setupProjectWatchers(orca, activeProjectDir)
+  if (!activeIsRemote) {
+    setupProjectWatchers(orca, activeProjectDir)
+  } else {
+    stopProjectWatchers()
+  }
 }
 
 async function saveActiveSelection(
@@ -246,11 +319,19 @@ async function saveActiveSelection(
     // ignore storage errors
   }
   try {
-    await writeSavedTarget(projectDir, target)
+    if (isRemoteReady()) {
+      await remoteBridge!.call(activeWorkspaceId!, 'writeTarget', { projectDir, target })
+    } else {
+      await writeSavedTarget(projectDir, target)
+    }
   } catch {
     // ignore
   }
-  setupProjectWatchers(orca, projectDir)
+  if (!activeIsRemote) {
+    setupProjectWatchers(orca, projectDir)
+  } else {
+    stopProjectWatchers()
+  }
 }
 
 function stopProjectWatchers(): void {
@@ -270,6 +351,7 @@ function stopProjectWatchers(): void {
 }
 
 function setupProjectWatchers(orca: OrcaWorkerApi, projectDir: string): void {
+  if (activeIsRemote) return
   if (watchedDir === projectDir && fsWatchers.length > 0) return
   stopProjectWatchers()
   watchedDir = projectDir
@@ -374,13 +456,29 @@ async function runAndBroadcastCompile(
   })
   await updateStatusBar(orca, `TeX ⟳ ${target}`, 'accent', `Compiling ${target}...`)
 
-  const result = await compileTexTarget({
-    projectDir,
-    target,
-    configuredEngine: chosenEngine,
-    customBinDir: settings.texBinDir || undefined,
-    overlay: overlay ?? null
-  })
+  let result: CompileResult & { workDir: string }
+  if (isRemoteReady()) {
+    result = await remoteBridge!.call<CompileResult & { workDir: string }>(
+      activeWorkspaceId!,
+      'compile',
+      {
+        projectDir,
+        target,
+        engine: chosenEngine,
+        customBinDir: settings.texBinDir || '',
+        overlay: overlay ?? null
+      },
+      180_000
+    )
+  } else {
+    result = await compileTexTarget({
+      projectDir,
+      target,
+      configuredEngine: chosenEngine,
+      customBinDir: settings.texBinDir || undefined,
+      overlay: overlay ?? null
+    })
+  }
 
   if (result.hasPdf) {
     latestWorkDirByKey.set(makeKey(projectDir, target), {
@@ -432,6 +530,8 @@ async function buildWorkspaceState(orca: OrcaWorkerApi): Promise<WorkspaceState>
     workspaceId: activeWorkspaceId,
     workspaceName: activeWorkspaceName,
     workspacePath: activeWorkspacePath,
+    hostId: activeHostId,
+    isRemote: activeIsRemote,
     branch: activeBranch,
     projects: cachedProjects,
     activeProjectDir,
@@ -442,9 +542,9 @@ async function buildWorkspaceState(orca: OrcaWorkerApi): Promise<WorkspaceState>
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  remoteBridge = new RemoteWorkspaceBridge(orca)
   orca.log('TeX Studio worker activated')
 
-  // Subscribe to workspace and agent events
   orca.events.on('workspace.changed', async () => {
     const state = await buildWorkspaceState(orca)
     orca.panels.post('workspace.updated', state)
@@ -460,12 +560,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!event?.path || !/\.(tex|ltx|bib|sty|cls)$/i.test(event.path)) {
       return
     }
-    const savedPath = path.resolve(event.path)
-    const matched = cachedProjects.find(
-      (p) => savedPath === p.projectDir || savedPath.startsWith(p.projectDir + path.sep)
-    )
+    const savedNorm = event.path.replace(/\\/g, '/')
+    const matched = cachedProjects.find((p) => {
+      const pNorm = p.projectDir.replace(/\\/g, '/')
+      return savedNorm === pNorm || savedNorm.startsWith(pNorm + '/')
+    })
     if (matched) {
-      // Schedule async compile after Orca completes the disk write
       scheduleAutoCompile(orca, matched.projectDir)
     }
   })
@@ -486,19 +586,52 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw err
     }
     const proj = cachedProjects.find((p) => p.projectDir === req.projectDir)
-    const chosenTarget =
-      req.target || (proj ? proj.defaultTarget : 'main.tex')
+    const chosenTarget = req.target || (proj ? proj.defaultTarget : 'main.tex')
     await saveActiveSelection(orca, req.projectDir, chosenTarget)
     const state = await buildWorkspaceState(orca)
     orca.panels.post('workspace.updated', state)
     return state
   })
 
+  orca.panels.handle('tex.tree', async (input): Promise<{ tree: TexDocNode | null }> => {
+    const req = (input || {}) as { projectDir?: string; target?: string }
+    const projectDir = req.projectDir || activeProjectDir
+    const target = req.target || activeTarget
+    if (!projectDir || !target) return { tree: null }
+    if (isRemoteReady()) {
+      return await remoteBridge!.call<{ tree: TexDocNode }>(activeWorkspaceId!, 'tree', {
+        projectDir,
+        target
+      })
+    }
+    const tree = await buildTexDocumentTree(projectDir, target)
+    return { tree }
+  })
+
   orca.panels.handle('tex.matchDocument', async (input) => {
     const req = (input || {}) as { text?: string }
     if (typeof req.text !== 'string') return { matched: false }
     if (cachedProjects.length === 0) await refreshWorkspaceInfo(orca)
-    const hit = await matchTexDocument(cachedProjects, req.text)
+    if (cachedProjects.length === 0) return { matched: false }
+
+    let hit: { projectDir: string; relFile: string; target: string } | null = null
+    if (isRemoteReady()) {
+      const res = await remoteBridge!.call<{
+        matched: boolean
+        projectDir?: string
+        relFile?: string
+        target?: string
+      }>(activeWorkspaceId!, 'matchDocument', {
+        projects: cachedProjects,
+        text: req.text
+      })
+      if (res.matched && res.projectDir && res.relFile && res.target) {
+        hit = { projectDir: res.projectDir, relFile: res.relFile, target: res.target }
+      }
+    } else {
+      hit = await matchTexDocument(cachedProjects, req.text)
+    }
+
     if (!hit) return { matched: false }
     await saveActiveSelection(orca, hit.projectDir, hit.target)
     return { matched: true, ...hit }
@@ -510,6 +643,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const err = new Error('projectDir and relPath are required') as Error & { code?: string }
       err.code = 'invalid_params'
       throw err
+    }
+    if (isRemoteReady()) {
+      return await remoteBridge!.call<{ relPath: string; content: string; mtimeMs: number }>(
+        activeWorkspaceId!,
+        'readFile',
+        { projectDir: req.projectDir, relPath: req.relPath }
+      )
     }
     const full = assertInside(req.projectDir, req.relPath)
     const content = await fsp.readFile(full, 'utf8')
@@ -524,6 +664,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       content?: string
       compile?: boolean
       target?: string
+      engine?: string
     }
     if (!req.projectDir || !req.relPath || typeof req.content !== 'string') {
       const err = new Error('projectDir, relPath, and content are required') as Error & {
@@ -532,20 +673,32 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
-    const full = assertInside(req.projectDir, req.relPath)
-    lastSelfWriteTs = Date.now()
-    await fsp.writeFile(full, req.content, 'utf8')
-    const st = await fsp.stat(full)
+    let mtimeMs = Date.now()
+    if (isRemoteReady()) {
+      const written = await remoteBridge!.call<{ ok: boolean; mtimeMs: number }>(
+        activeWorkspaceId!,
+        'writeFile',
+        { projectDir: req.projectDir, relPath: req.relPath, content: req.content }
+      )
+      mtimeMs = written.mtimeMs
+    } else {
+      const full = assertInside(req.projectDir, req.relPath)
+      lastSelfWriteTs = Date.now()
+      await fsp.writeFile(full, req.content, 'utf8')
+      const st = await fsp.stat(full)
+      mtimeMs = st.mtimeMs
+    }
     let compileResult = null
     if (req.compile) {
       const target = req.target || activeTarget || 'main.tex'
       compileResult = await runAndBroadcastCompile(orca, {
         projectDir: req.projectDir,
         target,
+        engineOverride: req.engine,
         overlay: null
       })
     }
-    return { ok: true, mtimeMs: st.mtimeMs, compileResult }
+    return { ok: true, mtimeMs, compileResult }
   })
 
   orca.panels.handle('tex.openInEditor', async (input) => {
@@ -553,8 +706,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!activeWorkspaceId || !activeWorkspacePath || !req.projectDir || !req.relPath) {
       return { opened: false }
     }
-    const full = assertInside(req.projectDir, req.relPath)
-    const wsRel = path.relative(activeWorkspacePath, full).replace(/\\/g, '/')
+    const wsNorm = activeWorkspacePath.replace(/\\/g, '/').replace(/\/$/, '')
+    const projNorm = req.projectDir.replace(/\\/g, '/').replace(/\/$/, '')
+    const relNorm = req.relPath.replace(/\\/g, '/').replace(/^\//, '')
+    const fullNorm = `${projNorm}/${relNorm}`
+    const wsRel = fullNorm.startsWith(wsNorm + '/') ? fullNorm.slice(wsNorm.length + 1) : relNorm
     await orca.host.call('editor.open', {
       workspaceId: activeWorkspaceId,
       path: wsRel
@@ -590,6 +746,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const req = (input || {}) as { projectDir?: string; target?: string }
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
+    const chunkSize = isRemoteReady() ? REMOTE_PDF_CHUNK_SIZE : LOCAL_PDF_CHUNK_SIZE
     if (!projectDir || !target) {
       return {
         exists: false,
@@ -599,12 +756,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         size: 0,
         mtimeMs: 0,
         hash: null,
-        chunkSize: PDF_CHUNK_SIZE,
+        chunkSize,
         totalChunks: 0,
         isShadow: false
       }
     }
     const { workDir, isShadow } = getWorkDirFor(projectDir, target)
+    if (isRemoteReady()) {
+      return await remoteBridge!.call<PdfMeta>(activeWorkspaceId!, 'pdfMeta', {
+        projectDir,
+        workDir,
+        target,
+        chunkSize
+      })
+    }
     let info = await getPdfInfo(workDir, target)
     let usedShadow = isShadow
     if (!info.exists && workDir !== projectDir) {
@@ -619,8 +784,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       size: info.size,
       mtimeMs: info.mtimeMs,
       hash: info.hash,
-      chunkSize: PDF_CHUNK_SIZE,
-      totalChunks: info.exists ? Math.ceil(info.size / PDF_CHUNK_SIZE) : 0,
+      chunkSize,
+      totalChunks: info.exists ? Math.ceil(info.size / chunkSize) : 0,
       isShadow: usedShadow
     }
   })
@@ -635,13 +800,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
     const index = Math.max(0, Number(req.index) || 0)
-    const chunkSize = Math.min(PDF_CHUNK_SIZE, Math.max(16_384, Number(req.chunkSize) || PDF_CHUNK_SIZE))
     if (!projectDir || !target) {
       const err = new Error('projectDir and target are required') as Error & { code?: string }
       err.code = 'invalid_params'
       throw err
     }
     const { workDir } = getWorkDirFor(projectDir, target)
+    if (isRemoteReady()) {
+      const chunkSize = Math.min(
+        REMOTE_PDF_CHUNK_SIZE,
+        Math.max(8192, Number(req.chunkSize) || REMOTE_PDF_CHUNK_SIZE)
+      )
+      return await remoteBridge!.call<{ index: number; dataBase64: string; byteLength: number }>(
+        activeWorkspaceId!,
+        'pdfChunk',
+        { projectDir, workDir, target, index, chunkSize }
+      )
+    }
+    const chunkSize = Math.min(
+      LOCAL_PDF_CHUNK_SIZE,
+      Math.max(16_384, Number(req.chunkSize) || LOCAL_PDF_CHUNK_SIZE)
+    )
     const stem = getTargetStem(target)
     let pdfPath = path.join(workDir, `${stem}.pdf`)
     try {
@@ -669,7 +848,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('synctex.edit', async (input) => {
+  orca.panels.handle('synctex.edit', async (input): Promise<SyncEditResult> => {
     const req = (input || {}) as {
       projectDir?: string
       target?: string
@@ -684,6 +863,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const { workDir } = getWorkDirFor(projectDir, target)
     const settings = await readPluginSettings(orca)
+    if (isRemoteReady()) {
+      return await remoteBridge!.call<SyncEditResult>(activeWorkspaceId!, 'synctexEdit', {
+        projectDir,
+        workDir,
+        target,
+        page: Number(req.page),
+        xPt: Number(req.xPt) || 0,
+        yPt: Number(req.yPt) || 0,
+        customBinDir: settings.texBinDir || ''
+      })
+    }
     return await syncPdfToTex({
       projectDir,
       workDir,
@@ -695,7 +885,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
-  orca.panels.handle('synctex.view', async (input) => {
+  orca.panels.handle('synctex.view', async (input): Promise<SyncViewResult> => {
     const req = (input || {}) as {
       projectDir?: string
       target?: string
@@ -710,6 +900,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const { workDir } = getWorkDirFor(projectDir, target)
     const settings = await readPluginSettings(orca)
+    if (isRemoteReady()) {
+      return await remoteBridge!.call<SyncViewResult>(activeWorkspaceId!, 'synctexView', {
+        projectDir,
+        workDir,
+        target,
+        relFile: req.relFile,
+        line: Number(req.line),
+        column: Number(req.column) || 1,
+        customBinDir: settings.texBinDir || ''
+      })
+    }
     return await syncTexToPdf({
       projectDir,
       workDir,
@@ -728,9 +929,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
     if (!projectDir || !target) return { notes: [], mdPath: null, relMdPath: null }
-    const notes = await readNotes(projectDir, target)
-    const paths = getNotesPaths(projectDir, target)
-    return { notes, mdPath: paths.mdPath, relMdPath: paths.relMdPath }
+    return await readNotesAny(projectDir, target)
   })
 
   orca.panels.handle('notes.add', async (input) => {
@@ -753,7 +952,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
-    const notes = await readNotes(projectDir, target)
+    const { notes } = await readNotesAny(projectDir, target)
     const now = new Date().toISOString()
     const rects = Array.isArray(req.rects) ? req.rects : []
     const page = Math.max(1, Number(req.page) || 1)
@@ -773,7 +972,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...(req.pdfHash ? { anchorPdf: req.pdfHash } : {})
     }
     const nextNotes = [...notes, note]
-    const written = await writeNotes(projectDir, target, nextNotes)
+    const written = await writeNotesAny(projectDir, target, nextNotes)
     orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
     return { note, notes: nextNotes, relMdPath: written.relMdPath }
   })
@@ -795,7 +994,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
-    const notes = await readNotes(projectDir, target)
+    const { notes } = await readNotesAny(projectDir, target)
     const now = new Date().toISOString()
     let updatedNote: TexNote | null = null
     const nextNotes = notes.map((n) => {
@@ -810,7 +1009,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       return updatedNote
     })
-    const written = await writeNotes(projectDir, target, nextNotes)
+    const written = await writeNotesAny(projectDir, target, nextNotes)
     orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
     return { note: updatedNote, notes: nextNotes, relMdPath: written.relMdPath }
   })
@@ -824,14 +1023,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
-    const notes = await readNotes(projectDir, target)
+    const { notes } = await readNotesAny(projectDir, target)
     const nextNotes = notes.filter((n) => n.id !== req.id)
-    const written = await writeNotes(projectDir, target, nextNotes)
+    const written = await writeNotesAny(projectDir, target, nextNotes)
     orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
     return { notes: nextNotes, relMdPath: written.relMdPath }
   })
 
-  // --- AI CLI Session Bridge (Codex, AGY, Claude, etc.) ---
+  // --- AI CLI Session Bridge ---
 
   orca.panels.handle('agents.refresh', async () => {
     const agents = await listLiveAgentsAndTerminals(orca, activeWorkspaceId)
@@ -849,7 +1048,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
     if (!projectDir || !target) return { prompt: '', count: 0 }
-    const allNotes = await readNotes(projectDir, target)
+    const { notes: allNotes } = await readNotesAny(projectDir, target)
     const selectedNotes =
       req.noteIds && req.noteIds.length > 0
         ? allNotes.filter((n) => req.noteIds!.includes(n.id))
@@ -888,7 +1087,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw err
     }
 
-    const allNotes = await readNotes(projectDir, target)
+    const { notes: allNotes } = await readNotesAny(projectDir, target)
     const selectedNotes =
       req.noteIds && req.noteIds.length > 0
         ? allNotes.filter((n) => req.noteIds!.includes(n.id))
@@ -897,8 +1096,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { sent: false, reason: 'No matching comments to send' }
     }
 
-    // Ensure .texnote/notes.md & notes.json are freshly synced on disk first
-    await writeNotes(projectDir, target, allNotes)
+    await writeNotesAny(projectDir, target, allNotes)
 
     const settings = await readPluginSettings(orca)
     const mode = req.mode || settings.defaultSendMode
@@ -942,7 +1140,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           })
         : n
     )
-    await writeNotes(projectDir, target, updatedNotes)
+    await writeNotesAny(projectDir, target, updatedNotes)
     orca.panels.post('notes.changed', { projectDir, target, notes: updatedNotes })
 
     try {
@@ -954,7 +1152,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             : `Inserted ${selectedNotes.length} comment(s) into ${targetAgent?.title || 'AI session'} prompt`
       })
     } catch {
-      // ignore notification failure
+      // ignore
     }
 
     return {
@@ -985,7 +1183,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw err
     }
 
-    const allNotes = await readNotes(projectDir, target)
+    const { notes: allNotes } = await readNotesAny(projectDir, target)
     const selectedNotes =
       req.noteIds && req.noteIds.length > 0
         ? allNotes.filter((n) => req.noteIds!.includes(n.id))
@@ -994,7 +1192,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { launched: false, reason: 'No matching comments to send' }
     }
 
-    await writeNotes(projectDir, target, allNotes)
+    await writeNotesAny(projectDir, target, allNotes)
     const settings = await readPluginSettings(orca)
     const prompt = formatNotesForAi({
       workspacePath: activeWorkspacePath,
@@ -1025,7 +1223,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           })
         : n
     )
-    await writeNotes(projectDir, target, updatedNotes)
+    await writeNotesAny(projectDir, target, updatedNotes)
     orca.panels.post('notes.changed', { projectDir, target, notes: updatedNotes })
 
     return {
@@ -1066,7 +1264,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!preferred) {
       return 'No running AI CLI session or terminal found in this workspace.'
     }
-    const allNotes = await readNotes(activeProjectDir, activeTarget)
+    const { notes: allNotes } = await readNotesAny(activeProjectDir, activeTarget)
     const openNotes = allNotes.filter((n) => n.status === 'open')
     if (openNotes.length === 0) {
       return 'No open comments to send.'
@@ -1093,11 +1291,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `Sent ${openNotes.length} open comment(s) to ${preferred.title} (${settings.defaultSendMode}).`
   })
 
-  // Initial background workspace scan
   void refreshWorkspaceInfo(orca)
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   stopProjectWatchers()
   latestWorkDirByKey.clear()
+  if (remoteBridge) {
+    await remoteBridge.dispose()
+    remoteBridge = null
+  }
 }

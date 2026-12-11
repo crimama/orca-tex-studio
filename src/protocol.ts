@@ -48,6 +48,29 @@ export type TexNote = {
   [key: string]: unknown
 }
 
+export type TexHeading = {
+  level: number
+  title: string
+  line: number
+}
+
+export type TexDocNode = {
+  relPath: string
+  label: string
+  kind: 'root' | 'preamble' | 'section' | 'bib' | 'other'
+  exists: boolean
+  includedFrom?: string | null
+  includeLine?: number | null
+  headings: TexHeading[]
+  children: TexDocNode[]
+}
+
+export type TexBuildScript = {
+  label: string
+  command: string
+  forTarget?: string | null
+}
+
 export type TexProject = {
   projectDir: string
   relDir: string
@@ -55,6 +78,7 @@ export type TexProject = {
   targets: string[]
   defaultTarget: string
   files: string[]
+  buildScripts?: TexBuildScript[]
 }
 
 export type CompileDiagnostic = {
@@ -108,6 +132,8 @@ export type WorkspaceState = {
   workspaceId: string | null
   workspaceName: string | null
   workspacePath: string | null
+  hostId: string | null
+  isRemote: boolean
   branch: string | null
   projects: TexProject[]
   activeProjectDir: string | null

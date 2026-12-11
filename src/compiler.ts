@@ -12,6 +12,7 @@ import type {
   TexProject
 } from './protocol'
 import { getTargetStem, readSavedTarget, recordBuildRevision } from './texnote'
+import { detectBuildScripts, selectBuildScriptForTarget } from './tree'
 
 const SKIP_DIRS = new Set([
   '.git',
@@ -204,13 +205,15 @@ export async function discoverTexProjects(workspacePath: string, maxDepth = 4): 
     const defaultTarget =
       savedTarget && targets.includes(savedTarget) ? savedTarget : targets[0]
     const relDir = path.relative(workspacePath, projectDir).replace(/\\/g, '/') || '.'
+    const buildScripts = await detectBuildScripts(projectDir, targets)
     projects.push({
       projectDir,
       relDir,
       name: relDir === '.' ? path.basename(workspacePath) : relDir,
       targets,
       defaultTarget,
-      files
+      files,
+      buildScripts
     })
   }
 
@@ -631,6 +634,45 @@ export async function compileTexTarget(options: {
   const engine = detectEngine(texSource, configuredEngine, preambleExtra)
   const stem = getTargetStem(target)
   let combinedLog = ''
+
+  if (configuredEngine === 'script') {
+    const scripts = await detectBuildScripts(projectDir, [target])
+    const chosen = selectBuildScriptForTarget(scripts, target)
+    if (!chosen) {
+      return {
+        ok: false,
+        projectDir,
+        workDir,
+        target,
+        engine: 'script',
+        pdfPath: null,
+        hasPdf: false,
+        pdfSize: 0,
+        pdfMtimeMs: 0,
+        pdfHash: null,
+        durationMs: Date.now() - started,
+        isShadow,
+        diagnostics: [],
+        logTail: '',
+        error: 'No Makefile or build_pdf*.sh script found in this TeX project.'
+      }
+    }
+    const res = await runProcess(buildKey, 'sh', ['-c', chosen.command], projectDir, {
+      customBinDir
+    })
+    combinedLog = `$ ${chosen.command}\n${res.stdout}\n${res.stderr}`
+    return await finishCompile({
+      projectDir,
+      workDir: projectDir,
+      target,
+      engine: chosen.label,
+      isShadow: false,
+      started,
+      exitCode: res.code,
+      cancelled: res.cancelled,
+      combinedLog
+    })
+  }
 
   if (engine === 'latexmk') {
     const res = await runProcess(
