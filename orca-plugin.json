@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "tex-studio",
   "name": "TeX Studio",
-  "version": "0.3.1",
-  "description": "Live LaTeX editing, compilation, PDF preview with SyncTeX, .texnote-compatible highlights & comments, and direct handoff to running AI CLI sessions (Codex, AGY, Claude).",
+  "version": "0.3.2",
+  "description": "Live LaTeX editing, compilation, PDF preview with SyncTeX, .texnote-compatible highlights & comments, and copying selected comments with their source context.",
   "author": {
     "name": "crimama",
     "url": "https://github.com/crimama"
@@ -54,11 +54,6 @@
       {
         "id": "tex-studio.compile",
         "title": "TeX Studio: Compile Active TeX",
-        "when": "workspace"
-      },
-      {
-        "id": "tex-studio.sendOpenNotes",
-        "title": "TeX Studio: Send Open Comments to AI",
         "when": "workspace"
       }
     ],
@@ -132,24 +127,6 @@
         "default": 1200,
         "minimum": 300,
         "maximum": 10000
-      },
-      {
-        "key": "defaultSendMode",
-        "title": "Default AI send mode",
-        "description": "Insert puts the prompt into the AI CLI input box for review; Submit sends Enter right away.",
-        "type": "string",
-        "default": "insert",
-        "enum": ["insert", "submit"],
-        "enumLabels": ["Insert into prompt (review first)", "Send & run immediately"]
-      },
-      {
-        "key": "defaultPromptStyle",
-        "title": "Default AI prompt style",
-        "description": "Inline includes full quote, file:line, and comment; Pointer asks the AI to read .texnote/notes.md.",
-        "type": "string",
-        "default": "inline",
-        "enum": ["inline", "pointer"],
-        "enumLabels": ["Full inline context + file ref", "Compact pointer to .texnote/notes.md"]
       },
       {
         "key": "defaultHighlightColor",

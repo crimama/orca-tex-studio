@@ -166,8 +166,6 @@ async function readPluginSettings(orca: OrcaWorkerApi): Promise<WorkspaceState['
     autoCompileOnSave,
     livePreviewInEditor,
     compileDebounceMs,
-    defaultSendMode,
-    defaultPromptStyle,
     defaultHighlightColor
   ] = await Promise.all([
     orca.settings.get<string>('engine'),
@@ -175,8 +173,6 @@ async function readPluginSettings(orca: OrcaWorkerApi): Promise<WorkspaceState['
     orca.settings.get<boolean>('autoCompileOnSave'),
     orca.settings.get<boolean>('livePreviewInEditor'),
     orca.settings.get<number>('compileDebounceMs'),
-    orca.settings.get<string>('defaultSendMode'),
-    orca.settings.get<string>('defaultPromptStyle'),
     orca.settings.get<string>('defaultHighlightColor')
   ])
   return {
@@ -186,8 +182,8 @@ async function readPluginSettings(orca: OrcaWorkerApi): Promise<WorkspaceState['
     livePreviewInEditor: livePreviewInEditor ?? true,
     compileDebounceMs:
       typeof compileDebounceMs === 'number' && compileDebounceMs >= 300 ? compileDebounceMs : 1200,
-    defaultSendMode: defaultSendMode === 'submit' ? 'submit' : 'insert',
-    defaultPromptStyle: defaultPromptStyle === 'pointer' ? 'pointer' : 'inline',
+    defaultSendMode: 'insert',
+    defaultPromptStyle: 'inline',
     defaultHighlightColor: (['yellow', 'green', 'blue', 'pink', 'orange'].includes(
       defaultHighlightColor || ''
     )
@@ -1640,6 +1636,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       color?: HighlightColor
       status?: 'open' | 'resolved'
       quote?: string
+      source?: NoteSource | null
     }
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
@@ -1654,6 +1651,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...(req.color ? { color: req.color } : {}),
       ...(req.status ? { status: req.status } : {}),
       ...(typeof req.quote === 'string' ? { quote: req.quote } : {}),
+      ...(req.source !== undefined ? { source: req.source } : {}),
       updatedAt: now
     }
     const key = makeKey(projectDir, target)
@@ -1950,48 +1948,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     return res.ok
       ? `Compiled ${res.target} with ${res.engine} in ${(res.durationMs / 1000).toFixed(1)}s.`
       : `Compile failed (${res.target}): ${res.error || 'see log'}`
-  })
-
-  orca.commands.register('tex-studio.sendOpenNotes', async () => {
-    await refreshWorkspaceInfo(orca)
-    if (!activeProjectDir || !activeTarget) {
-      return 'No active LaTeX project found.'
-    }
-    const agents = await listLiveAgentsAndTerminals(orca, activeWorkspaceId)
-    const preferred =
-      agents.find((a) => a.isAgent && a.state === 'waiting') ||
-      agents.find((a) => a.isAgent) ||
-      agents[0]
-    if (!preferred) {
-      return 'No running AI CLI session or terminal found in this workspace.'
-    }
-    const { notes: allNotes } = await readNotesAny(activeProjectDir, activeTarget)
-    const openNotes = allNotes.filter((n) => n.status === 'open')
-    if (openNotes.length === 0) {
-      return 'No open comments to send.'
-    }
-    const settings = await readPluginSettings(orca)
-    const prompt = formatNotesForAi({
-      workspacePath: activeWorkspacePath,
-      projectDir: activeProjectDir,
-      target: activeTarget,
-      allNotes,
-      selectedNotes: openNotes,
-      style: settings.defaultPromptStyle
-    })
-    await sendTextAny(
-      orca,
-      activeWorkspaceId,
-      preferred.terminalId,
-      prompt,
-      settings.defaultSendMode === 'submit'
-    )
-    try {
-      await orca.host.call('terminal.focus', { terminalId: preferred.terminalId })
-    } catch {
-      // ignore
-    }
-    return `Sent ${openNotes.length} open comment(s) to ${preferred.title} (${settings.defaultSendMode}).`
   })
 
   // Workspace info is loaded lazily on first state.get / command / workspace.changed

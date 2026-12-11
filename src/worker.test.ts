@@ -301,6 +301,13 @@ test('worker discovers TeX project, compiles PDF, serves chunks, and sends notes
         source: { path: 'main.tex', line: 3 }
       })) as { note: { id: string } }
       assert.ok(added.note.id)
+      const updated = (await worker.request('notes.update', {
+        projectDir: tmpDir,
+        target: 'main.tex',
+        id: added.note.id,
+        source: { path: 'sec/intro.tex', line: 12 }
+      })) as { note: { source: { path: string; line: number } } }
+      assert.deepEqual(updated.note.source, { path: 'sec/intro.tex', line: 12 })
 
       // Send comment to running Codex terminal
       const sent = (await worker.request('ai.sendNotes', {

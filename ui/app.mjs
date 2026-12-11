@@ -1,6 +1,7 @@
 import { PdfPreviewView } from './pdf-view.mjs'
 import { startTexDocumentSession } from './sync.ts'
 import { TexCodeEditor } from './tex-editor.mjs'
+import { formatSelectedNotes } from './notes-copy.mjs'
 
 const MODE = document.body.dataset.mode === 'editor' ? 'editor' : 'panel'
 const COLORS = ['yellow', 'green', 'blue', 'pink', 'orange']
@@ -16,8 +17,6 @@ const state = {
   showTreeSidebar: true,
   engine: 'auto',
   livePreview: true,
-  sendMode: 'insert',
-  promptStyle: 'inline',
   defaultColor: 'yellow',
   notes: [],
   relMdPath: '.texnote/notes.md',
@@ -25,8 +24,6 @@ const state = {
   selectedNoteId: null,
   checkedNoteIds: new Set(),
   editingNoteId: null,
-  agents: [],
-  selectedTerminalId: '',
   compiling: false,
   lastCompile: null,
   pdfHash: null,
@@ -65,9 +62,6 @@ function scheduleSaveViewState() {
       projectDir: state.projectDir,
       target: state.target,
       engine: state.engine,
-      sendMode: state.sendMode,
-      promptStyle: state.promptStyle,
-      selectedTerminalId: state.selectedTerminalId,
       showTreeSidebar: state.showTreeSidebar,
       showNotesDrawer: state.showNotesDrawer,
       panelTab: state.panelTab,
@@ -111,21 +105,6 @@ function base64ToUint8Array(b64) {
 function getActiveProject() {
   const projects = state.workspace?.projects || []
   return projects.find((p) => p.projectDir === state.projectDir) || null
-}
-
-function formatAgentLabel(a) {
-  const stateIcon =
-    a.state === 'waiting'
-      ? '●'
-      : a.state === 'working'
-        ? '◐'
-        : a.state === 'blocked'
-          ? '!'
-          : a.state === 'done'
-            ? '✓'
-            : '▸'
-  const kind = a.agent ? `[${a.agent}] ` : '[term] '
-  return `${stateIcon} ${kind}${a.title}`
 }
 
 function relativeTimeShort(iso) {
@@ -191,7 +170,7 @@ function buildShell() {
     tabs.className = 'panel-tabs'
     tabs.innerHTML = `
       <button class="panel-tab active" data-tab="pdf">PDF</button>
-      <button class="panel-tab" data-tab="notes">Notes & AI <span id="tab-notes-badge" class="tab-badge">0</span></button>
+      <button class="panel-tab" data-tab="notes">Notes <span id="tab-notes-badge" class="tab-badge">0</span></button>
       <button class="panel-tab" data-tab="tex">TeX Files</button>
       <button class="panel-tab" data-tab="log">Log <span id="tab-log-badge" class="tab-badge hidden">0</span></button>
     `
@@ -249,38 +228,17 @@ function buildShell() {
     <div id="pdf-scroll" class="pdf-scroll"></div>
   `
 
-  // --- Notes & AI Bridge Drawer ---
+  // --- Notes Drawer ---
   const notesDrawer = document.createElement('div')
   notesDrawer.className = 'notes-drawer'
   notesDrawer.innerHTML = `
     <div class="ai-bridge-box">
       <div class="ai-bridge-header">
-        <span>AI CLI Bridge</span>
+        <span>Comments</span>
         <span id="notes-md-path" style="font-size:10.5px;font-weight:400;color:var(--ts-muted-fg);font-family:var(--ts-font-mono);">.texnote/notes.md</span>
       </div>
       <div class="ai-bridge-row">
-        <select id="sel-agent" class="ts-select" title="Running AI CLI sessions & terminals"></select>
-        <button id="btn-refresh-agents" class="ts-btn sm" title="Refresh running sessions">↻</button>
-      </div>
-      <div class="ai-bridge-row">
-        <select id="sel-send-mode" class="ts-select" style="flex:0 1 auto;min-width:92px" title="Insert puts prompt in input box; Submit presses Enter">
-          <option value="insert">Insert only</option>
-          <option value="submit">Send & Run</option>
-        </select>
-        <select id="sel-prompt-style" class="ts-select" style="flex:0 1 auto;min-width:96px" title="Inline full text or pointer to .texnote/notes.md">
-          <option value="inline">Inline full</option>
-          <option value="pointer">File pointer</option>
-        </select>
-      </div>
-      <div class="ai-bridge-row">
-        <button id="btn-send-ai" class="ts-btn primary sm" style="flex:1">Send Open to AI</button>
-        <button id="btn-copy-prompt" class="ts-btn sm" title="Copy formatted AI prompt">Copy</button>
-        <select id="sel-launch-agent" class="ts-select" style="flex:0 1 auto;min-width:86px" title="Launch new AI session with open/selected comments">
-          <option value="">+ Launch…</option>
-          <option value="codex">Codex</option>
-          <option value="antigravity">AGY</option>
-          <option value="claude">Claude</option>
-        </select>
+        <button id="btn-copy-notes" class="ts-btn primary sm" style="flex:1" disabled>Copy selected</button>
       </div>
     </div>
     <div class="notes-filter-bar">
@@ -288,6 +246,7 @@ function buildShell() {
       <button class="ts-btn sm" data-filter="resolved">Resolved</button>
       <button class="ts-btn sm" data-filter="all">All</button>
       <span class="topbar-spacer"></span>
+      <button id="btn-select-visible" class="ts-btn sm ghost">Select visible</button>
       <button id="btn-clear-checks" class="ts-btn sm ghost hidden">Clear sel</button>
     </div>
     <div id="notes-list" class="notes-list"></div>
@@ -329,11 +288,10 @@ function buildShell() {
       <span id="popover-source" style="font-size:10.5px;font-family:var(--ts-font-mono);color:var(--ts-muted-fg);">SyncTeX…</span>
     </div>
     <div id="popover-quote" class="popover-quote"></div>
-    <textarea id="popover-comment" class="ts-textarea" rows="3" placeholder="Add a comment for AI or yourself (leave empty for highlight only)…"></textarea>
+    <textarea id="popover-comment" class="ts-textarea" rows="3" placeholder="Add a comment (leave empty for highlight only)…"></textarea>
     <div class="popover-row">
       <button id="btn-pop-highlight" class="ts-btn sm">Highlight</button>
       <button id="btn-pop-save" class="ts-btn sm primary">Save</button>
-      <button id="btn-pop-send" class="ts-btn sm primary" title="Save comment and send immediately to selected AI CLI">Save & → AI</button>
       <span class="topbar-spacer"></span>
       <button id="btn-pop-cancel" class="ts-btn sm ghost">✕</button>
     </div>
@@ -374,13 +332,8 @@ function buildShell() {
   refs.btnBoxMode = document.getElementById('btn-box-mode')
   refs.pdfScroll = document.getElementById('pdf-scroll')
   refs.notesMdPath = document.getElementById('notes-md-path')
-  refs.selAgent = document.getElementById('sel-agent')
-  refs.btnRefreshAgents = document.getElementById('btn-refresh-agents')
-  refs.selSendMode = document.getElementById('sel-send-mode')
-  refs.selPromptStyle = document.getElementById('sel-prompt-style')
-  refs.btnSendAi = document.getElementById('btn-send-ai')
-  refs.btnCopyPrompt = document.getElementById('btn-copy-prompt')
-  refs.selLaunchAgent = document.getElementById('sel-launch-agent')
+  refs.btnCopyNotes = document.getElementById('btn-copy-notes')
+  refs.btnSelectVisible = document.getElementById('btn-select-visible')
   refs.btnClearChecks = document.getElementById('btn-clear-checks')
   refs.notesList = document.getElementById('notes-list')
   refs.diagList = document.getElementById('diag-list')
@@ -393,7 +346,6 @@ function buildShell() {
   refs.popoverComment = document.getElementById('popover-comment')
   refs.btnPopHighlight = document.getElementById('btn-pop-highlight')
   refs.btnPopSave = document.getElementById('btn-pop-save')
-  refs.btnPopSend = document.getElementById('btn-pop-send')
   refs.btnPopCancel = document.getElementById('btn-pop-cancel')
   refs.tabNotesBadge = document.getElementById('tab-notes-badge')
   refs.tabLogBadge = document.getElementById('tab-log-badge')
@@ -624,26 +576,10 @@ function bindControls() {
     if (state.boxMode) showToast('Box Highlight mode: drag over a figure, table, or equation.')
   })
 
-  refs.selAgent.addEventListener('change', () => {
-    state.selectedTerminalId = refs.selAgent.value
-    scheduleSaveViewState()
-  })
-  refs.btnRefreshAgents.addEventListener('click', () => void refreshAgents())
-  refs.selSendMode.addEventListener('change', () => {
-    state.sendMode = refs.selSendMode.value
-    scheduleSaveViewState()
-  })
-  refs.selPromptStyle.addEventListener('change', () => {
-    state.promptStyle = refs.selPromptStyle.value
-    scheduleSaveViewState()
-  })
-  refs.btnSendAi.addEventListener('click', () => void sendSelectedOrOpenNotesToAi())
-  refs.btnCopyPrompt.addEventListener('click', () => void copySelectedOrOpenPrompt())
-  refs.selLaunchAgent.addEventListener('change', async () => {
-    const agent = refs.selLaunchAgent.value
-    refs.selLaunchAgent.value = ''
-    if (!agent) return
-    await launchNewAgentWithNotes(agent)
+  refs.btnCopyNotes.addEventListener('click', () => void copySelectedNotes())
+  refs.btnSelectVisible.addEventListener('click', () => {
+    for (const note of visibleNotes()) state.checkedNoteIds.add(note.id)
+    renderNotesUI()
   })
 
   refs.notesDrawer.querySelectorAll('[data-filter]').forEach((btn) => {
@@ -663,19 +599,16 @@ function bindControls() {
 
   refs.btnPopCancel.addEventListener('click', closeSelectionPopover)
   refs.btnPopHighlight.addEventListener('click', () =>
-    void commitSelectionNote({ sendToAi: false, highlightOnly: true })
+    void commitSelectionNote({ highlightOnly: true })
   )
   refs.btnPopSave.addEventListener('click', () =>
-    void commitSelectionNote({ sendToAi: false, highlightOnly: false })
-  )
-  refs.btnPopSend.addEventListener('click', () =>
-    void commitSelectionNote({ sendToAi: true, highlightOnly: false })
+    void commitSelectionNote({ highlightOnly: false })
   )
   refs.popoverComment.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeSelectionPopover()
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault()
-      void commitSelectionNote({ sendToAi: false, highlightOnly: false })
+      void commitSelectionNote({ highlightOnly: false })
     }
   })
 
@@ -817,8 +750,6 @@ function renderWorkspaceSelectors() {
   }
   refs.selEngine.value = state.engine
   if (refs.btnLive) refs.btnLive.classList.toggle('active', state.livePreview)
-  refs.selSendMode.value = state.sendMode
-  refs.selPromptStyle.value = state.promptStyle
   updateEditorHeader()
 }
 
@@ -1023,33 +954,8 @@ async function loadDocumentTree({ force = false } = {}) {
   }
 }
 
-function renderAgentsUI() {
-  refs.selAgent.innerHTML = ''
-  if (state.agents.length === 0) {
-    const opt = document.createElement('option')
-    opt.value = ''
-    opt.textContent = 'No running AI / terminal'
-    refs.selAgent.append(opt)
-    state.selectedTerminalId = ''
-    return
-  }
-
-  const stillExists = state.agents.some((a) => a.terminalId === state.selectedTerminalId)
-  if (!stillExists) {
-    const preferred =
-      state.agents.find((a) => a.isAgent && a.state === 'waiting') ||
-      state.agents.find((a) => a.isAgent) ||
-      state.agents[0]
-    state.selectedTerminalId = preferred?.terminalId || ''
-  }
-
-  for (const a of state.agents) {
-    const opt = document.createElement('option')
-    opt.value = a.terminalId
-    opt.textContent = formatAgentLabel(a)
-    if (a.terminalId === state.selectedTerminalId) opt.selected = true
-    refs.selAgent.append(opt)
-  }
+function visibleNotes() {
+  return state.notes.filter((note) => state.noteFilter === 'all' || note.status === state.noteFilter)
 }
 
 function renderNotesUI() {
@@ -1058,19 +964,19 @@ function renderNotesUI() {
   if (refs.tabNotesBadge) refs.tabNotesBadge.textContent = String(openCount)
   refs.notesMdPath.textContent = state.relMdPath || '.texnote/notes.md'
 
-  const checkedCount = state.checkedNoteIds.size
+  const selected = state.notes.filter((note) => state.checkedNoteIds.has(note.id))
+  const checkedCount = selected.length
   refs.btnClearChecks.classList.toggle('hidden', checkedCount === 0)
-  refs.btnSendAi.textContent =
-    checkedCount > 0 ? `Send Selected (${checkedCount}) → AI` : `Send Open (${openCount}) → AI`
-  refs.btnSendAi.disabled = (checkedCount === 0 && openCount === 0) || !state.selectedTerminalId
+  refs.btnCopyNotes.textContent = checkedCount ? 'Copy selected (' + checkedCount + ')' : 'Copy selected'
+  const waitingForSource = selected.some((note) => pendingSources.has(note.id))
+  refs.btnCopyNotes.disabled = checkedCount === 0 || waitingForSource
+  if (waitingForSource) refs.btnCopyNotes.textContent = 'Finding source location…'
+  refs.btnSelectVisible.disabled = visibleNotes().length === 0
 
+  const visibleIds = new Set(visibleNotes().map((note) => note.id))
   const visible = state.notes
     .map((note, idx) => ({ note, memoNumber: idx + 1 }))
-    .filter(({ note }) => {
-      if (state.noteFilter === 'open') return note.status === 'open'
-      if (state.noteFilter === 'resolved') return note.status === 'resolved'
-      return true
-    })
+    .filter(({ note }) => visibleIds.has(note.id))
 
   refs.notesList.innerHTML = ''
   if (visible.length === 0) {
@@ -1103,7 +1009,7 @@ function renderNotesUI() {
     const chk = document.createElement('input')
     chk.type = 'checkbox'
     chk.checked = state.checkedNoteIds.has(note.id)
-    chk.title = 'Select for batch AI send'
+    chk.title = 'Select for copying'
     chk.addEventListener('click', (e) => e.stopPropagation())
     chk.addEventListener('change', () => {
       if (chk.checked) state.checkedNoteIds.add(note.id)
@@ -1181,16 +1087,6 @@ function renderNotesUI() {
     const actions = document.createElement('div')
     actions.className = 'note-actions'
 
-    const sendOneBtn = document.createElement('button')
-    sendOneBtn.className = 'ts-btn sm primary'
-    sendOneBtn.textContent = '→ AI'
-    sendOneBtn.title = 'Send this comment to the selected AI CLI session'
-    sendOneBtn.disabled = !state.selectedTerminalId
-    sendOneBtn.addEventListener('click', (e) => {
-      e.stopPropagation()
-      void sendNotesToAi([note.id])
-    })
-
     const editBtn = document.createElement('button')
     editBtn.className = 'ts-btn sm'
     editBtn.textContent = 'Edit'
@@ -1217,7 +1113,7 @@ function renderNotesUI() {
       void deleteNote(note.id)
     })
 
-    actions.append(sendOneBtn, editBtn, toggleBtn, delBtn)
+    actions.append(editBtn, toggleBtn, delBtn)
     card.append(actions)
 
     card.addEventListener('click', () => {
@@ -1289,7 +1185,6 @@ async function openSelectionPopover(sel) {
   refs.popoverQuote.textContent = sel.quote
   refs.popoverComment.value = ''
   refs.popoverSource.textContent = 'SyncTeX…'
-  refs.btnPopSend.disabled = !state.selectedTerminalId
 
   refs.popoverSwatches.innerHTML = ''
   for (const c of COLORS) {
@@ -1314,18 +1209,21 @@ async function openSelectionPopover(sel) {
   refs.popover.style.top = `${top}px`
   setTimeout(() => refs.popoverComment.focus(), 10)
 
-  try {
-    const sync = await orca.plugin.request('synctex.edit', {
+  sel.sourcePromise = orca.plugin.request('synctex.edit', {
       projectDir: state.projectDir,
       target: state.target,
       page: sel.page,
       xPt: sel.xPt,
       yPt: sel.yPt
-    })
+    }).then((sync) => sync?.found && sync.relPath && sync.line
+      ? { path: sync.relPath, line: sync.line }
+      : null).catch(() => null)
+  try {
+    const source = await sel.sourcePromise
     if (state.pendingSelection !== sel) return
-    if (sync?.found && sync.relPath && sync.line) {
-      state.popoverSource = { path: sync.relPath, line: sync.line }
-      refs.popoverSource.textContent = `${sync.relPath}:${sync.line}`
+    if (source) {
+      state.popoverSource = source
+      refs.popoverSource.textContent = `${source.path}:${source.line}`
     } else {
       refs.popoverSource.textContent = `Page ${sel.page}`
     }
@@ -1346,6 +1244,7 @@ function closeSelectionPopover() {
 }
 
 const pendingNotes = new Map()
+const pendingSources = new Set()
 
 function mergePendingNotes(notes, projectDir, target) {
   const ids = new Set(notes.map((note) => note.id))
@@ -1354,7 +1253,7 @@ function mergePendingNotes(notes, projectDir, target) {
     .map((item) => item.note)]
 }
 
-async function commitSelectionNote({ sendToAi, highlightOnly }) {
+async function commitSelectionNote({ highlightOnly }) {
   const sel = state.pendingSelection
   if (!sel || !state.projectDir || !state.target) return
   const comment = highlightOnly ? '' : refs.popoverComment.value.trim()
@@ -1362,6 +1261,7 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
   const source = state.popoverSource
   const projectDir = state.projectDir
   const target = state.target
+  const workspaceId = state.workspace?.workspaceId
   const optimisticId = makeLocalNoteId()
   const now = new Date().toISOString()
 
@@ -1381,6 +1281,7 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
   }
 
   pendingNotes.set(optimisticId, { projectDir, target, note: optimisticNote })
+  if (!source && sel.sourcePromise) pendingSources.add(optimisticId)
 
   // Instant optimistic UI: close popover and paint highlight + card in 0ms
   closeSelectionPopover()
@@ -1414,12 +1315,23 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
       pdfView.setNotes(state.notes, state.selectedNoteId)
       renderNotesUI()
     }
-    if (sendToAi && res.note?.id) {
-      await sendNotesToAi([res.note.id])
-    } else {
-      showToast(comment ? 'Comment saved' : 'Highlight saved', 1800)
+    showToast(comment ? 'Comment saved' : 'Highlight saved', 1800)
+    if (!source && sel.sourcePromise) {
+      void sel.sourcePromise.then(async (resolvedSource) => {
+        if (resolvedSource && state.workspace?.workspaceId === workspaceId) {
+          await orca.plugin.request('notes.update', {
+            projectDir, target, id: optimisticId, source: resolvedSource
+          }, { timeoutMs: 120_000 })
+        }
+      }).catch(() => {
+        showToast('Could not save the source location')
+      }).finally(() => {
+        pendingSources.delete(optimisticId)
+        renderNotesUI()
+      })
     }
   } catch (err) {
+    pendingSources.delete(optimisticId)
     pendingNotes.delete(optimisticId)
     // Roll back optimistic note and restore popover with user's typed comment
     if (state.projectDir === projectDir && state.target === target) {
@@ -1468,13 +1380,11 @@ async function loadInitialState({ rescan = false, loadContent = true, preferCach
 }
 
 function applyWorkspaceState(ws, { adoptDefaultProject = true } = {}) {
+  if (state.workspace?.workspaceId !== ws.workspaceId) state.checkedNoteIds.clear()
   state.workspace = ws
-  state.agents = ws.agents || []
   if (ws.settings) {
     state.engine = ws.settings.engine || 'auto'
     state.livePreview = ws.settings.livePreviewInEditor ?? true
-    state.sendMode = ws.settings.defaultSendMode || 'insert'
-    state.promptStyle = ws.settings.defaultPromptStyle || 'inline'
     state.defaultColor = ws.settings.defaultHighlightColor || 'yellow'
   }
   if (adoptDefaultProject) {
@@ -1484,7 +1394,6 @@ function applyWorkspaceState(ws, { adoptDefaultProject = true } = {}) {
     }
   }
   renderWorkspaceSelectors()
-  renderAgentsUI()
   renderNotesUI()
 }
 
@@ -1739,109 +1648,58 @@ async function deleteNote(id) {
   }
 }
 
-async function refreshAgents() {
+async function copySelectedNotes() {
+  const selected = state.notes.filter((note) => state.checkedNoteIds.has(note.id))
+  if (selected.length === 0) return
+  const text = formatSelectedNotes(selected, state.projectDir)
+  const input = document.createElement('textarea')
+  input.value = text
+  input.setAttribute('readonly', '')
+  input.style.position = 'fixed'
+  input.style.left = '-9999px'
+  document.body.append(input)
+  input.select()
+  let copied = false
   try {
-    const res = await orca.plugin.request('agents.refresh', {}, { timeoutMs: 30_000 })
-    state.agents = res.agents || []
-    renderAgentsUI()
-    renderNotesUI()
+    copied = document.execCommand('copy')
   } catch {
-    // ignore
+    // Some embedded editors disable the copy command.
+  } finally {
+    input.remove()
   }
-}
-
-function getTargetNoteIds() {
-  if (state.checkedNoteIds.size > 0) return Array.from(state.checkedNoteIds)
-  return state.notes.filter((n) => n.status === 'open').map((n) => n.id)
-}
-
-async function sendSelectedOrOpenNotesToAi() {
-  const ids = getTargetNoteIds()
-  if (ids.length === 0) {
-    showToast('No open or selected comments to send.')
-    return
-  }
-  await sendNotesToAi(ids)
-}
-
-async function sendNotesToAi(noteIds) {
-  if (!state.selectedTerminalId) {
-    showToast('No running AI CLI session selected. Open Codex/AGY or use "+ Launch…".')
-    return
-  }
-  try {
-    const res = await orca.plugin.request('ai.sendNotes', {
-      projectDir: state.projectDir,
-      target: state.target,
-      noteIds,
-      terminalId: state.selectedTerminalId,
-      mode: state.sendMode,
-      style: state.promptStyle,
-      focusTerminal: true
-    }, { timeoutMs: 60_000 })
-    if (res.sent) {
-      state.notes = res.notes || state.notes
-      state.checkedNoteIds.clear()
-      renderNotesUI()
-      showToast(
-        res.mode === 'submit'
-          ? `Sent ${res.count} comment(s) to AI CLI`
-          : `Inserted ${res.count} comment(s) into AI CLI prompt`
-      )
-    } else {
-      showToast(res.reason || 'Could not send to AI terminal')
+  if (!copied) {
+    try {
+      await navigator.clipboard.writeText(text)
+      copied = true
+    } catch {
+      // Offer a selectable copy when clipboard access is unavailable.
     }
-  } catch (err) {
-    showToast(`AI send failed: ${err.message || err}`)
   }
-}
-
-async function copySelectedOrOpenPrompt() {
-  const ids = getTargetNoteIds()
-  if (ids.length === 0) {
-    showToast('No comments to copy.')
+  if (copied) {
+    showToast('Copied ' + selected.length + ' comment(s)')
     return
   }
-  try {
-    const res = await orca.plugin.request('ai.previewPrompt', {
-      projectDir: state.projectDir,
-      target: state.target,
-      noteIds: ids,
-      style: state.promptStyle
-    })
-    if (res.prompt) {
-      await navigator.clipboard.writeText(res.prompt)
-      showToast(`Copied prompt (${res.count} comment(s))`)
-    }
-  } catch (err) {
-    showToast(`Copy failed: ${err.message || err}`)
-  }
-}
 
-async function launchNewAgentWithNotes(agent) {
-  const ids = getTargetNoteIds()
-  if (ids.length === 0) {
-    showToast('No open or selected comments to send to a new agent.')
-    return
-  }
-  try {
-    const res = await orca.plugin.request('ai.launchWithNotes', {
-      projectDir: state.projectDir,
-      target: state.target,
-      noteIds: ids,
-      agent,
-      style: state.promptStyle
-    }, { timeoutMs: 60_000 })
-    if (res.launched) {
-      state.notes = res.notes || state.notes
-      state.checkedNoteIds.clear()
-      renderNotesUI()
-      showToast(`Launched ${agent} with ${res.count} comment(s)`)
-      setTimeout(() => void refreshAgents(), 1500)
-    }
-  } catch (err) {
-    showToast(`Launch failed: ${err.message || err}`)
-  }
+  const dialog = document.createElement('dialog')
+  dialog.style.cssText = 'width:min(600px,90vw);padding:20px;border:1px solid #888;border-radius:8px'
+  const instructions = document.createElement('p')
+  instructions.textContent = 'Select and copy the text below with Cmd+C or Ctrl+C.'
+  const content = document.createElement('textarea')
+  content.className = 'ts-textarea'
+  content.value = text
+  content.readOnly = true
+  content.rows = 14
+  content.style.width = '100%'
+  const close = document.createElement('button')
+  close.className = 'ts-btn'
+  close.textContent = 'Close'
+  close.addEventListener('click', () => dialog.close())
+  dialog.addEventListener('close', () => dialog.remove())
+  dialog.append(instructions, content, close)
+  document.body.append(dialog)
+  dialog.showModal()
+  content.focus()
+  content.select()
 }
 
 // --- SyncTeX Navigation ---
@@ -1929,10 +1787,7 @@ async function boot() {
   if (savedView && typeof savedView === 'object') {
     if (typeof savedView.showTreeSidebar === 'boolean') state.showTreeSidebar = savedView.showTreeSidebar
     if (typeof savedView.showNotesDrawer === 'boolean') state.showNotesDrawer = savedView.showNotesDrawer
-    if (typeof savedView.selectedTerminalId === 'string') state.selectedTerminalId = savedView.selectedTerminalId
     if (typeof savedView.engine === 'string') state.engine = savedView.engine
-    if (savedView.sendMode === 'insert' || savedView.sendMode === 'submit') state.sendMode = savedView.sendMode
-    if (savedView.promptStyle === 'inline' || savedView.promptStyle === 'pointer') state.promptStyle = savedView.promptStyle
     if (typeof savedView.fitWidth === 'boolean') pdfView.fitWidth = savedView.fitWidth
     if (typeof savedView.zoom === 'number' && savedView.zoom >= 0.45 && savedView.zoom <= 3.0) {
       pdfView.scale = savedView.zoom
@@ -1950,11 +1805,6 @@ async function boot() {
 
   orca.plugin.on('workspace.updated', (ws) => {
     applyWorkspaceState(ws)
-  })
-  orca.plugin.on('agents.updated', ({ agents }) => {
-    state.agents = agents || []
-    renderAgentsUI()
-    renderNotesUI()
   })
   orca.plugin.on('compile.started', (ev) => {
     if (ev.projectDir === state.projectDir && ev.target === state.target) {
@@ -2009,8 +1859,6 @@ async function boot() {
         }
         // Preserve user's saved engine/mode choices over settings defaults
         if (savedView?.engine) state.engine = savedView.engine
-        if (savedView?.sendMode) state.sendMode = savedView.sendMode
-        if (savedView?.promptStyle) state.promptStyle = savedView.promptStyle
         state.projectDir = match.projectDir
         state.target = match.target
         state.tabRelFile = match.relFile
