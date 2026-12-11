@@ -1,0 +1,149 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "tex-studio",
+  "name": "TeX Studio",
+  "version": "0.1.0",
+  "description": "Live LaTeX editing, compilation, PDF preview with SyncTeX, .texnote-compatible highlights & comments, and direct handoff to running AI CLI sessions (Codex, AGY, Claude).",
+  "author": {
+    "name": "crimama",
+    "url": "https://github.com/crimama"
+  },
+  "repository": "https://github.com/crimama/orca-tex-studio",
+  "homepage": "https://github.com/crimama/orca-tex-studio",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "tex-editor",
+        "title": "TeX Studio",
+        "extensions": [".tex", ".ltx"],
+        "entry": "ui/editor.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "panels": [
+      {
+        "id": "tex-preview",
+        "title": "TeX Studio",
+        "icon": "file-text",
+        "entry": "ui/panel.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "tex-studio.compile",
+        "title": "TeX Studio: Compile Active TeX",
+        "when": "workspace"
+      },
+      {
+        "id": "tex-studio.sendOpenNotes",
+        "title": "TeX Studio: Send Open Comments to AI",
+        "when": "workspace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "tex-studio.compile",
+        "key": "Mod+Shift+B",
+        "when": "workspace"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
+    ],
+    "hooks": [
+      { "event": "editor.save.before", "onError": "pass" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tex-status",
+        "text": "TeX",
+        "icon": "file-text",
+        "tooltip": "TeX Studio — click to compile active LaTeX target",
+        "command": "tex-studio.compile"
+      }
+    ],
+    "settings": [
+      {
+        "key": "engine",
+        "title": "LaTeX Engine",
+        "description": "Compiler used to build PDFs. Auto detects kotex/fontspec (lualatex) vs standard pdfLaTeX.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "pdflatex", "lualatex", "xelatex", "latexmk"],
+        "enumLabels": ["Auto-detect", "pdfLaTeX", "LuaLaTeX", "XeLaTeX", "latexmk"]
+      },
+      {
+        "key": "autoCompileOnSave",
+        "title": "Auto-compile on save & external edits",
+        "description": "Recompile the active target when .tex/.bib files are saved or edited by an AI agent.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "livePreviewInEditor",
+        "title": "Live preview while typing",
+        "description": "Compile unsaved editor edits in an isolated shadow directory after a short pause.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "compileDebounceMs",
+        "title": "Live compile debounce (ms)",
+        "description": "Delay after typing or file change before starting automatic compilation.",
+        "type": "integer",
+        "default": 1200,
+        "minimum": 300,
+        "maximum": 10000
+      },
+      {
+        "key": "defaultSendMode",
+        "title": "Default AI send mode",
+        "description": "Insert puts the prompt into the AI CLI input box for review; Submit sends Enter right away.",
+        "type": "string",
+        "default": "insert",
+        "enum": ["insert", "submit"],
+        "enumLabels": ["Insert into prompt (review first)", "Send & run immediately"]
+      },
+      {
+        "key": "defaultPromptStyle",
+        "title": "Default AI prompt style",
+        "description": "Inline includes full quote, file:line, and comment; Pointer asks the AI to read .texnote/notes.md.",
+        "type": "string",
+        "default": "inline",
+        "enum": ["inline", "pointer"],
+        "enumLabels": ["Full inline context + file ref", "Compact pointer to .texnote/notes.md"]
+      },
+      {
+        "key": "defaultHighlightColor",
+        "title": "Default highlight color",
+        "description": "Default color for newly created PDF highlights and comments.",
+        "type": "string",
+        "default": "yellow",
+        "enum": ["yellow", "green", "blue", "pink", "orange"],
+        "enumLabels": ["Yellow", "Green", "Blue", "Pink", "Orange"]
+      }
+    ]
+  }
+}

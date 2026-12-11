@@ -1,0 +1,8 @@
+{
+  "extends": "./.orca/types/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "ui/**/*.ts"]
+}
