@@ -1,9 +1,11 @@
 import * as crypto from 'node:crypto'
+import * as zlib from 'node:zlib'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 export const REMOTE_PDF_CHUNK_SIZE = 49_152 // 48 KiB raw -> ~64 KiB b64 -> 1024 lines of 64 chars
 
-const HELPER_PATH = '/tmp/orca-tex-studio-helper-v2.py'
+const HELPER_PATH = '/tmp/orca-tex-studio-helper-v3.py'
+const HELPER_B64_PATH = '/tmp/orca-tex-studio-helper-v3.gz.b64'
 
 // Self-contained Python 3 helper executed on the remote workspace host (e.g., Linux server)
 export const REMOTE_HELPER_PY = String.raw`#!/usr/bin/env python3
@@ -684,33 +686,98 @@ export class RemoteWorkspaceBridge {
     const terminalId = created.terminalId
     this.terminalByWorkspace.set(workspaceId, terminalId)
 
-    // Allow shell prompt to settle, then upload helper script in <=72-char base64 lines
-    await sleep(350)
-    const bootMarker = `__TS_BOOT_${crypto.randomBytes(4).toString('hex')}__`
-    const helperB64 = wrapLines(Buffer.from(REMOTE_HELPER_PY, 'utf8').toString('base64'), 72)
-    const uploadCmd = [
-      `base64 -d <<'__TS_HELPER_EOF__' > ${HELPER_PATH}`,
-      helperB64,
-      `__TS_HELPER_EOF__`,
-      `echo ${bootMarker}`
+    // 1. Wait until the remote shell is actually ready to run commands.
+    // Use printf with split arguments so the echoed command line never matches the output token.
+    const shellTok = crypto.randomBytes(4).toString('hex')
+    const shellReadyOut = `TS_SHELL_${shellTok}_UP`
+    const shellDeadline = Date.now() + 20_000
+    let shellReady = false
+    let lastProbe = 0
+    while (Date.now() < shellDeadline) {
+      if (Date.now() - lastProbe >= 650) {
+        lastProbe = Date.now()
+        await this.orca.host.call('terminal.sendText', {
+          terminalId,
+          text: `printf 'TS_SHELL_%s_UP\\n' '${shellTok}'`,
+          enter: true
+        })
+      }
+      await sleep(140)
+      const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 60 })
+      const joined = stripAnsi((read.lines || []).join('\n'))
+      if (joined.includes(shellReadyOut)) {
+        shellReady = true
+        break
+      }
+    }
+    if (!shellReady) {
+      throw new Error('Timed out waiting for remote workspace shell to become ready')
+    }
+
+    // 2. Upload gzip-compressed helper in small ~1.8 KB chunks so PTY buffers never truncate
+    const gzB64 = zlib.gzipSync(Buffer.from(REMOTE_HELPER_PY, 'utf8')).toString('base64')
+    const chunkChars = 1800
+    await this.orca.host.call('terminal.sendText', {
+      terminalId,
+      text: `rm -f ${HELPER_B64_PATH} ${HELPER_PATH}`,
+      enter: true
+    })
+    await sleep(80)
+
+    for (let offset = 0; offset < gzB64.length; offset += chunkChars) {
+      const part = wrapLines(gzB64.slice(offset, offset + chunkChars), 72)
+      const stepTok = crypto.randomBytes(3).toString('hex')
+      const stepOut = `TS_UP_${stepTok}_OK`
+      const cmd = [
+        `cat <<'__TS_P__' >> ${HELPER_B64_PATH}`,
+        part,
+        `__TS_P__`,
+        `printf 'TS_UP_%s_OK\\n' '${stepTok}'`
+      ].join('\n')
+      await this.orca.host.call('terminal.sendText', {
+        terminalId,
+        text: cmd,
+        enter: true
+      })
+      const stepDeadline = Date.now() + 10_000
+      let stepOk = false
+      while (Date.now() < stepDeadline) {
+        await sleep(70)
+        const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 60 })
+        const joined = stripAnsi((read.lines || []).join('\n'))
+        if (joined.includes(stepOut)) {
+          stepOk = true
+          break
+        }
+      }
+      if (!stepOk) {
+        throw new Error('Timed out uploading TeX Studio remote helper chunk')
+      }
+    }
+
+    // 3. Decompress helper with python3 and verify ready
+    const bootTok = crypto.randomBytes(4).toString('hex')
+    const bootOut = `TS_BOOT_${bootTok}_OK`
+    const decodeCmd = [
+      `python3 -c "import base64,gzip,pathlib; pathlib.Path('${HELPER_PATH}').write_bytes(gzip.decompress(base64.b64decode(''.join(pathlib.Path('${HELPER_B64_PATH}').read_text().split()))))" && rm -f ${HELPER_B64_PATH} && printf 'TS_BOOT_%s_OK\\n' '${bootTok}'`
     ].join('\n')
 
     await this.orca.host.call('terminal.sendText', {
       terminalId,
-      text: uploadCmd,
+      text: decodeCmd,
       enter: true
     })
 
     const deadline = Date.now() + 15_000
     while (Date.now() < deadline) {
-      await sleep(120)
-      const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 40 })
+      await sleep(100)
+      const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 60 })
       const joined = stripAnsi((read.lines || []).join('\n'))
-      if (joined.includes(bootMarker)) {
+      if (joined.includes(bootOut)) {
         return terminalId
       }
     }
-    throw new Error('Timed out initializing TeX Studio remote helper terminal')
+    throw new Error('Timed out decompressing TeX Studio remote helper (is python3 available on remote host?)')
   }
 
   call<T = unknown>(
@@ -724,15 +791,48 @@ export class RemoteWorkspaceBridge {
       const reqId = crypto.randomBytes(5).toString('hex')
       const startMarker = `<<<TS_B_${reqId}>>>`
       const endMarker = `<<<TS_E_${reqId}>>>`
-      const reqB64 = wrapLines(
-        Buffer.from(JSON.stringify({ op, ...payload }), 'utf8').toString('base64'),
-        72
-      )
-      const cmd = [
-        `python3 ${HELPER_PATH} ${reqId} <<'__TS_REQ_${reqId}__'`,
-        reqB64,
-        `__TS_REQ_${reqId}__`
-      ].join('\n')
+      const rawB64 = Buffer.from(JSON.stringify({ op, ...payload }), 'utf8').toString('base64')
+
+      let cmd: string
+      if (rawB64.length <= 1800) {
+        const reqB64 = wrapLines(rawB64, 72)
+        cmd = [
+          `python3 ${HELPER_PATH} ${reqId} <<'__TS_REQ_${reqId}__'`,
+          reqB64,
+          `__TS_REQ_${reqId}__`
+        ].join('\n')
+      } else {
+        // Large payload (e.g. saving a long .tex file or live overlay): stage in 1.8 KB chunks
+        const reqFile = `/tmp/orca-ts-req-${reqId}.b64`
+        await this.orca.host.call('terminal.sendText', {
+          terminalId,
+          text: `rm -f ${reqFile}`,
+          enter: true
+        })
+        await sleep(50)
+        for (let offset = 0; offset < rawB64.length; offset += 1800) {
+          const part = wrapLines(rawB64.slice(offset, offset + 1800), 72)
+          const stTok = crypto.randomBytes(3).toString('hex')
+          const stOut = `TS_RC_${stTok}_OK`
+          await this.orca.host.call('terminal.sendText', {
+            terminalId,
+            text: `cat <<'__TS_RC__' >> ${reqFile}\n${part}\n__TS_RC__\nprintf 'TS_RC_%s_OK\\n' '${stTok}'`,
+            enter: true
+          })
+          const stepDl = Date.now() + 10_000
+          let ok = false
+          while (Date.now() < stepDl) {
+            await sleep(60)
+            const read = await this.orca.host.call('terminal.read', { terminalId, maxLines: 40 })
+            if (stripAnsi((read.lines || []).join('\n')).includes(stOut)) {
+              ok = true
+              break
+            }
+          }
+          if (!ok) throw new Error(`Timed out staging remote payload for ${op}`)
+        }
+        cmd = `python3 ${HELPER_PATH} ${reqId} < ${reqFile} && rm -f ${reqFile}`
+      }
 
       await this.orca.host.call('terminal.sendText', {
         terminalId,

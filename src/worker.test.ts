@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -358,6 +358,152 @@ test('REMOTE_HELPER_PY handles discover, tree, compile, pdfMeta, pdfChunk, and n
     const chunk = runHelper({ op: 'pdfChunk', projectDir: projDir, target: 'main.tex', index: 0, chunkSize: 49152 })
     assert.equal(Buffer.from(chunk.dataBase64, 'base64').subarray(0, 4).toString('ascii'), '%PDF')
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('worker remote mode boots over bash PTY, matches exact main_ko.tex, compiles, and streams PDF chunks', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-remote-e2e-'))
+  const projA = path.join(tmpDir, 'alpha_paper')
+  const projB = path.join(tmpDir, 'tase_paper')
+  let bashProc: ReturnType<typeof spawn> | null = null
+  try {
+    await fs.mkdir(projA, { recursive: true })
+    await fs.mkdir(path.join(projB, 'sec_ko'), { recursive: true })
+    await fs.writeFile(
+      path.join(projA, 'main.tex'),
+      '\\documentclass{article}\n\\begin{document}\nAlpha English paper.\n\\end{document}\n',
+      'utf8'
+    )
+    const mainKoText = [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      '\\input{sec_ko/intro}',
+      '\\end{document}',
+      ''
+    ].join('\n')
+    await fs.writeFile(path.join(projB, 'main_ko.tex'), mainKoText, 'utf8')
+    await fs.writeFile(path.join(projB, 'sec_ko/intro.tex'), '\\section{Intro}\nRemote TASE test.\n', 'utf8')
+
+    let termBuf = ''
+    const host = mockHost({
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-remote-1',
+          branch: 'main',
+          displayName: 'FSAD-TTA',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-local-0',
+              kind: 'folder',
+              name: 'OtherMacProject',
+              path: '/tmp/nonexistent-mac-dir',
+              branch: 'main',
+              hostId: 'local'
+            },
+            {
+              id: 'ws-remote-1',
+              kind: 'worktree',
+              name: 'FSAD-TTA',
+              path: tmpDir,
+              branch: 'main',
+              hostId: 'runtime:linux-server'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'terminal.list': { terminals: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'terminal.create': () => {
+          bashProc = spawn('bash', [], { cwd: tmpDir, stdio: ['pipe', 'pipe', 'pipe'] })
+          bashProc.stdout?.on('data', (d: Buffer) => {
+            termBuf += d.toString('utf8')
+          })
+          bashProc.stderr?.on('data', (d: Buffer) => {
+            termBuf += d.toString('utf8')
+          })
+          return { terminalId: 'term-remote-helper' }
+        },
+        'terminal.sendText': (params: unknown) => {
+          const p = params as { text: string; enter?: boolean }
+          const input = p.text + (p.enter ? '\n' : '')
+          // Simulate PTY echoing sent text right into buffer!
+          termBuf += input
+          bashProc?.stdin?.write(input)
+          return { accepted: true }
+        },
+        'terminal.read': (params: unknown) => {
+          const p = params as { maxLines?: number }
+          const lines = termBuf.split('\n')
+          const limit = p.maxLines || 2000
+          return { lines: lines.slice(-limit), truncated: lines.length > limit }
+        },
+        'terminal.close': () => {
+          bashProc?.kill('SIGTERM')
+          return { closed: true }
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    try {
+      const ws = (await worker.request('state.get', { rescan: true })) as {
+        isRemote: boolean
+        workspaceId: string
+        projects: Array<{ projectDir: string }>
+        remoteError?: string | null
+      }
+      assert.equal(ws.workspaceId, 'ws-remote-1')
+      assert.equal(ws.isRemote, true)
+      assert.equal(ws.remoteError ?? null, null)
+      assert.equal(ws.projects.length, 2)
+
+      // Exact match picks tase_paper/main_ko.tex, NOT alpha_paper/main.tex!
+      const matched = (await worker.request('tex.matchDocument', { text: mainKoText })) as {
+        matched: boolean
+        projectDir: string
+        relFile: string
+        target: string
+      }
+      assert.equal(matched.matched, true)
+      assert.equal(matched.projectDir, projB)
+      assert.equal(matched.relFile, 'main_ko.tex')
+      assert.equal(matched.target, 'main_ko.tex')
+
+      // Compile remotely over the bash helper
+      const comp = (await worker.request('tex.compile', {
+        projectDir: projB,
+        target: 'main_ko.tex',
+        engine: 'pdflatex'
+      })) as { ok: boolean; hasPdf: boolean; pdfSize: number }
+      assert.equal(comp.ok, true)
+      assert.equal(comp.hasPdf, true)
+      assert.ok(comp.pdfSize > 500)
+
+      // Stream PDF bytes back over the remote terminal bridge
+      const meta = (await worker.request('pdf.meta', {
+        projectDir: projB,
+        target: 'main_ko.tex'
+      })) as { exists: boolean; totalChunks: number }
+      assert.equal(meta.exists, true)
+      assert.ok(meta.totalChunks >= 1)
+
+      const chunk0 = (await worker.request('pdf.chunk', {
+        projectDir: projB,
+        target: 'main_ko.tex',
+        index: 0
+      })) as { dataBase64: string }
+      assert.equal(Buffer.from(chunk0.dataBase64, 'base64').subarray(0, 4).toString('ascii'), '%PDF')
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    if (bashProc && !bashProc.killed) bashProc.kill('SIGKILL')
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })

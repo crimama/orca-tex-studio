@@ -128,17 +128,29 @@ export type LiveAgentSession = {
   isAgent: boolean
 }
 
+export type WorkspaceSummary = {
+  id: string
+  name: string
+  path: string
+  branch: string | null
+  hostId: string | null
+  isRemote: boolean
+}
+
 export type WorkspaceState = {
   workspaceId: string | null
   workspaceName: string | null
   workspacePath: string | null
   hostId: string | null
   isRemote: boolean
+  platform: string
   branch: string | null
+  workspaces: WorkspaceSummary[]
   projects: TexProject[]
   activeProjectDir: string | null
   activeTarget: string | null
   agents: LiveAgentSession[]
+  remoteError?: string | null
   settings: {
     engine: string
     texBinDir: string

@@ -118,6 +118,7 @@ function buildShell() {
           ? `<button id="btn-toggle-tree" class="ts-btn sm active" title="Toggle linked TeX files & outline tree">≡ Files</button>`
           : ''
       }
+      <select id="sel-workspace" class="ts-select hidden" title="Orca Workspace" style="max-width:140px"></select>
       <select id="sel-project" class="ts-select" title="TeX Project"></select>
       <select id="sel-target" class="ts-select" title="Root TeX Target (main)"></select>
       <select id="sel-engine" class="ts-select" title="LaTeX Compiler" style="max-width:128px">
@@ -309,6 +310,7 @@ function buildShell() {
 
   // Cache refs
   refs.btnToggleTree = document.getElementById('btn-toggle-tree')
+  refs.selWorkspace = document.getElementById('sel-workspace')
   refs.selProject = document.getElementById('sel-project')
   refs.selTarget = document.getElementById('sel-target')
   refs.selEngine = document.getElementById('sel-engine')
@@ -468,6 +470,24 @@ function bindControls() {
 
   refs.btnSaveLinked.addEventListener('click', () => {
     void saveLinkedFile(texEditor.getValue(), true)
+  })
+
+  refs.selWorkspace.addEventListener('change', async () => {
+    const wsId = refs.selWorkspace.value
+    if (!wsId) return
+    try {
+      const ws = await orca.plugin.request('state.selectWorkspace', { workspaceId: wsId }, { timeoutMs: 45_000 })
+      state.projectDir = ws.activeProjectDir
+      state.target = ws.activeTarget
+      applyWorkspaceState(ws)
+      if (state.projectDir && state.target) {
+        await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
+      } else {
+        pdfView.clear('No LaTeX project found in this workspace.')
+      }
+    } catch (err) {
+      showToast(`Workspace switch failed: ${err.message || err}`)
+    }
   })
 
   refs.selProject.addEventListener('change', async () => {
@@ -663,6 +683,21 @@ function updateEditorHeader() {
 }
 
 function renderWorkspaceSelectors() {
+  const workspaces = state.workspace?.workspaces || []
+  refs.selWorkspace.innerHTML = ''
+  if (workspaces.length > 1) {
+    refs.selWorkspace.classList.remove('hidden')
+    for (const w of workspaces) {
+      const opt = document.createElement('option')
+      opt.value = w.id
+      opt.textContent = (w.isRemote ? '☁ ' : '') + w.name
+      if (w.id === state.workspace?.workspaceId) opt.selected = true
+      refs.selWorkspace.append(opt)
+    }
+  } else {
+    refs.selWorkspace.classList.add('hidden')
+  }
+
   const projects = state.workspace?.projects || []
   refs.selProject.innerHTML = ''
   if (projects.length === 0) {
@@ -710,6 +745,17 @@ function renderWorkspaceSelectors() {
   }
 
   refs.remoteBadge.classList.toggle('hidden', !state.workspace?.isRemote)
+  if (state.workspace?.isRemote) {
+    refs.remoteBadge.title = `Remote host (${state.workspace.hostId || 'remote'}): ${state.workspace.workspacePath || ''}`
+  }
+  if (state.workspace?.remoteError) {
+    updateCompileStatusPill('err', 'Remote error')
+    refs.logPre.textContent =
+      `Workspace: ${state.workspace.workspaceName || '(none)'} (${state.workspace.hostId || 'local'})\n` +
+      `Path: ${state.workspace.workspacePath || '(none)'}\n` +
+      `Plugin host OS: ${state.workspace.platform || 'unknown'}\n` +
+      `Error: ${state.workspace.remoteError}`
+  }
   refs.selEngine.value = state.engine
   if (refs.btnLive) refs.btnLive.classList.toggle('active', state.livePreview)
   refs.selSendMode.value = state.sendMode
@@ -1275,17 +1321,24 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
 
 // --- Worker RPC Operations ---
 
-async function loadInitialState({ rescan = false } = {}) {
+async function loadInitialState({ rescan = false, loadContent = true } = {}) {
   try {
-    const ws = await orca.plugin.request('state.get', { rescan }, { timeoutMs: 45_000 })
+    const ws = await orca.plugin.request('state.get', { rescan }, { timeoutMs: 60_000 })
     applyWorkspaceState(ws)
+    if (!loadContent) return ws
     if (state.projectDir && state.target) {
       await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
+    } else if (ws.remoteError) {
+      pdfView.clear(`Remote workspace connection error: ${ws.remoteError}`)
     } else {
-      pdfView.clear('No LaTeX project (\\documentclass) found in this workspace.')
+      pdfView.clear(
+        `No LaTeX project (\\documentclass) found in workspace "${ws.workspaceName || ''}" (${ws.workspacePath || ''}).`
+      )
     }
+    return ws
   } catch (err) {
     pdfView.clear(`Failed to connect to TeX Studio worker: ${err.message || err}`)
+    return null
   }
 }
 
@@ -1708,14 +1761,17 @@ async function boot() {
       }
     })
 
-    await loadInitialState()
+    // Fetch workspace list & projects first WITHOUT loading an unrelated project's PDF/tree yet
+    const ws = await loadInitialState({ loadContent: false })
+    let matched = false
     try {
       const match = await orca.plugin.request(
         'tex.matchDocument',
         { text: docSession.value },
-        { timeoutMs: 30_000 }
+        { timeoutMs: 45_000 }
       )
       if (match?.matched) {
+        matched = true
         state.projectDir = match.projectDir
         state.target = match.target
         state.tabRelFile = match.relFile
@@ -1723,11 +1779,27 @@ async function boot() {
         renderWorkspaceSelectors()
         await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
       }
-    } catch {
-      // keep default workspace selection
+    } catch (err) {
+      showToast(`Document match error: ${err.message || err}`, 4000)
+    }
+
+    if (!matched) {
+      state.tabRelFile = null
+      state.activeRelFile = null
+      renderWorkspaceSelectors()
+      if (ws?.remoteError) {
+        pdfView.clear(`Remote workspace error: ${ws.remoteError}`)
+      } else if (state.projectDir && state.target) {
+        await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
+        showToast('Opened buffer was not matched automatically — select its Workspace/Project above.', 4000)
+      } else {
+        pdfView.clear(
+          `Could not match this .tex file in workspace "${ws?.workspaceName || ''}". Pick the workspace above.`
+        )
+      }
     }
   } else {
-    await loadInitialState()
+    await loadInitialState({ loadContent: true })
   }
 }
 

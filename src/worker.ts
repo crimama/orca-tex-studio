@@ -22,7 +22,8 @@ import type {
   TexDocNode,
   TexNote,
   TexProject,
-  WorkspaceState
+  WorkspaceState,
+  WorkspaceSummary
 } from './protocol'
 import { REMOTE_PDF_CHUNK_SIZE, RemoteWorkspaceBridge } from './remote'
 import {
@@ -52,6 +53,9 @@ let activeWorkspacePath: string | null = null
 let activeHostId: string | null = null
 let activeIsRemote = false
 let activeBranch: string | null = null
+let manualWorkspaceOverrideId: string | null = null
+let allWorkspaces: WorkspaceSummary[] = []
+let lastRemoteError: string | null = null
 let cachedProjects: TexProject[] = []
 let activeProjectDir: string | null = null
 let activeTarget: string | null = null
@@ -220,27 +224,71 @@ async function writeNotesAny(
 }
 
 async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
+  lastRemoteError = null
   try {
     const ctx = await orca.host.call('workspace.readContext', {})
     const listRes = await orca.host.call('workspace.list', {})
     const workspaces = listRes.workspaces || []
 
-    let matched = ctx?.workspaceId
-      ? workspaces.find((w) => w.id === ctx.workspaceId)
+    allWorkspaces = workspaces.map((w) => ({
+      id: w.id,
+      name: w.name,
+      path: w.path,
+      branch: w.branch ?? null,
+      hostId: w.hostId ?? null,
+      isRemote: Boolean(
+        w.path && ((w.hostId && w.hostId !== 'local') || !fs.existsSync(w.path))
+      )
+    }))
+
+    let matched = manualWorkspaceOverrideId
+      ? workspaces.find((w) => w.id === manualWorkspaceOverrideId)
       : undefined
-    if (!matched && ctx?.displayName) {
-      matched = workspaces.find((w) => w.name === ctx.displayName)
+
+    if (!matched && ctx?.workspaceId) {
+      matched =
+        workspaces.find((w) => w.id === ctx.workspaceId) ||
+        workspaces.find(
+          (w) => w.id.endsWith(ctx.workspaceId!) || ctx.workspaceId!.endsWith(w.id)
+        )
     }
+
+    if (!matched && ctx?.displayName) {
+      const byName = workspaces.filter(
+        (w) =>
+          w.name === ctx.displayName ||
+          path.posix.basename(w.path.replace(/\\/g, '/')) === ctx.displayName
+      )
+      matched =
+        (ctx.branch ? byName.find((w) => w.branch === ctx.branch) : undefined) || byName[0]
+    }
+
+    // Fallback: match by checking which workspace owns any focused terminal
+    if (!matched && ctx?.terminals && ctx.terminals.length > 0) {
+      const ctxTermIds = new Set(ctx.terminals.map((t) => t.id))
+      for (const w of workspaces) {
+        try {
+          const tl = await orca.host.call('terminal.list', { workspaceId: w.id })
+          if ((tl.terminals || []).some((t) => ctxTermIds.has(t.id))) {
+            matched = w
+            break
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     if (!matched && workspaces.length > 0) {
       matched = workspaces[0]
     }
 
     const prevKey = `${activeWorkspaceId}:${activeWorkspacePath}`
-    activeWorkspaceId = ctx?.workspaceId || matched?.id || null
-    activeWorkspaceName = ctx?.displayName || matched?.name || null
+    activeWorkspaceId = matched?.id || ctx?.workspaceId || null
+    activeWorkspaceName = matched?.name || ctx?.displayName || null
     activeWorkspacePath = matched?.path || null
     activeHostId = matched?.hostId ?? null
-    activeBranch = ctx?.branch || matched?.branch || null
+    activeBranch = matched?.branch || ctx?.branch || null
     activeIsRemote = Boolean(
       activeWorkspacePath &&
         ((activeHostId && activeHostId !== 'local') || !fs.existsSync(activeWorkspacePath))
@@ -249,14 +297,20 @@ async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
     const nextKey = `${activeWorkspaceId}:${activeWorkspacePath}`
     if (activeWorkspacePath && (nextKey !== prevKey || cachedProjects.length === 0)) {
       if (isRemoteReady()) {
-        const res = await remoteBridge!.call<{ projects: TexProject[] }>(
-          activeWorkspaceId!,
-          'discover',
-          { workspacePath: activeWorkspacePath }
-        )
-        cachedProjects = res.projects || []
+        try {
+          const res = await remoteBridge!.call<{ projects: TexProject[] }>(
+            activeWorkspaceId!,
+            'discover',
+            { workspacePath: activeWorkspacePath, maxDepth: 5 }
+          )
+          cachedProjects = res.projects || []
+        } catch (err) {
+          lastRemoteError = err instanceof Error ? err.message : String(err)
+          orca.log(`remote discover failed: ${lastRemoteError}`)
+          cachedProjects = []
+        }
       } else {
-        cachedProjects = await discoverTexProjects(activeWorkspacePath)
+        cachedProjects = await discoverTexProjects(activeWorkspacePath, 5)
       }
       await restoreActiveSelection(orca)
     } else if (!activeWorkspacePath) {
@@ -265,7 +319,8 @@ async function refreshWorkspaceInfo(orca: OrcaWorkerApi): Promise<void> {
       activeTarget = null
     }
   } catch (err) {
-    orca.log(`refreshWorkspaceInfo failed: ${err instanceof Error ? err.message : String(err)}`)
+    lastRemoteError = err instanceof Error ? err.message : String(err)
+    orca.log(`refreshWorkspaceInfo failed: ${lastRemoteError}`)
   }
 }
 
@@ -532,11 +587,14 @@ async function buildWorkspaceState(orca: OrcaWorkerApi): Promise<WorkspaceState>
     workspacePath: activeWorkspacePath,
     hostId: activeHostId,
     isRemote: activeIsRemote,
+    platform: process.platform,
     branch: activeBranch,
+    workspaces: allWorkspaces,
     projects: cachedProjects,
     activeProjectDir,
     activeTarget,
     agents,
+    remoteError: lastRemoteError,
     settings
   }
 }
@@ -546,6 +604,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.log('TeX Studio worker activated')
 
   orca.events.on('workspace.changed', async () => {
+    manualWorkspaceOverrideId = null
     const state = await buildWorkspaceState(orca)
     orca.panels.post('workspace.updated', state)
   })
@@ -576,6 +635,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     const req = (input || {}) as { rescan?: boolean }
     if (req.rescan) cachedProjects = []
     return await buildWorkspaceState(orca)
+  })
+
+  orca.panels.handle('state.selectWorkspace', async (input) => {
+    const req = (input || {}) as { workspaceId?: string }
+    manualWorkspaceOverrideId = req.workspaceId || null
+    cachedProjects = []
+    activeProjectDir = null
+    activeTarget = null
+    const state = await buildWorkspaceState(orca)
+    orca.panels.post('workspace.updated', state)
+    return state
   })
 
   orca.panels.handle('state.selectProject', async (input) => {
