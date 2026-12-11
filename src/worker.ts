@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
@@ -40,8 +41,70 @@ import {
 } from './texnote'
 import { buildTexDocumentTree } from './tree'
 
-const PLUGIN_VERSION = '0.2.10'
+const PLUGIN_VERSION = '0.3.0'
 const LOCAL_PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, safely under 1 MiB RPC cap
+const MAX_PDF_CACHE_BYTES = 48 * 1024 * 1024 // 48 MiB in-memory PDF LRU cache across tab switches
+
+type CachedPdfEntry = {
+  hash: string
+  size: number
+  mtimeMs: number
+  pdfPath: string | null
+  isShadow: boolean
+  bytes: Buffer
+  checkedAt: number
+}
+
+type PendingPdfAssembly = {
+  hash: string
+  size: number
+  mtimeMs: number
+  pdfPath: string | null
+  isShadow: boolean
+  chunkSize: number
+  totalChunks: number
+  chunks: Map<number, Buffer>
+}
+
+type CachedNotesEntry = {
+  notes: TexNote[]
+  relMdPath: string
+  mdPath: string
+  ts: number
+}
+
+type CachedDocMatch = {
+  workspaceId: string
+  projectDir: string
+  relFile: string
+  target: string
+  exact: boolean
+  ts: number
+}
+
+const pdfBytesCache = new Map<string, CachedPdfEntry>()
+const pendingPdfAssembly = new Map<string, PendingPdfAssembly>()
+const notesCache = new Map<string, CachedNotesEntry>()
+const treeCache = new Map<string, { tree: TexDocNode; ts: number }>()
+const docMatchCache = new Map<string, CachedDocMatch>()
+const agentsCache = new Map<string, { agents: LiveAgentSession[]; ts: number }>()
+let agentsRefreshInFlight: Promise<void> | null = null
+
+function setPdfCache(key: string, entry: CachedPdfEntry): void {
+  pdfBytesCache.delete(key)
+  pdfBytesCache.set(key, entry)
+  let total = 0
+  for (const e of pdfBytesCache.values()) total += e.bytes.byteLength
+  for (const [k, e] of pdfBytesCache.entries()) {
+    if (total <= MAX_PDF_CACHE_BYTES || k === key) break
+    total -= e.bytes.byteLength
+    pdfBytesCache.delete(k)
+  }
+}
+
+function hashText(text: string): string {
+  return crypto.createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex')
+}
 
 type ActiveSelection = {
   projectDir: string
@@ -199,7 +262,24 @@ async function listLiveAgentsAndTerminals(
     }
   }
 
+  if (workspaceId) {
+    agentsCache.set(workspaceId, { agents: sessions, ts: Date.now() })
+  }
   return sessions
+}
+
+function triggerBackgroundAgentsRefresh(orca: OrcaWorkerApi, workspaceId: string | null): void {
+  if (!workspaceId || agentsRefreshInFlight) return
+  agentsRefreshInFlight = listLiveAgentsAndTerminals(orca, workspaceId)
+    .then((agents) => {
+      orca.panels.post('agents.updated', { agents })
+    })
+    .catch(() => {
+      // ignore background refresh error
+    })
+    .finally(() => {
+      agentsRefreshInFlight = null
+    })
 }
 
 async function sendTextAny(
@@ -235,11 +315,20 @@ async function launchAgentAny(
   return await orca.host.call('agent.launch', { workspaceId, agent, prompt })
 }
 
-async function readNotesAny(projectDir: string, target: string): Promise<{
+async function readNotesAny(
+  projectDir: string,
+  target: string,
+  options: { force?: boolean } = {}
+): Promise<{
   notes: TexNote[]
   relMdPath: string
   mdPath: string
 }> {
+  const key = makeKey(projectDir, target)
+  const cached = notesCache.get(key)
+  if (!options.force && cached) {
+    return { notes: cached.notes, relMdPath: cached.relMdPath, mdPath: cached.mdPath }
+  }
   if (isRemoteReady()) {
     const chunks: Buffer[] = []
     let offset = 0
@@ -266,14 +355,18 @@ async function readNotesAny(projectDir: string, target: string): Promise<{
     const res = JSON.parse(jsonBuf.toString('utf8')) as {
       notes: TexNote[]; relMdPath: string; mdPath: string
     }
-    return {
+    const entry: CachedNotesEntry = {
       notes: Array.isArray(res.notes) ? res.notes : [],
       relMdPath: res.relMdPath || getNotesPaths(projectDir, target).relMdPath,
-      mdPath: res.mdPath || getNotesPaths(projectDir, target).mdPath
+      mdPath: res.mdPath || getNotesPaths(projectDir, target).mdPath,
+      ts: Date.now()
     }
+    notesCache.set(key, entry)
+    return { notes: entry.notes, relMdPath: entry.relMdPath, mdPath: entry.mdPath }
   }
   const notes = await readNotes(projectDir, target)
   const paths = getNotesPaths(projectDir, target)
+  notesCache.set(key, { notes, relMdPath: paths.relMdPath, mdPath: paths.mdPath, ts: Date.now() })
   return { notes, relMdPath: paths.relMdPath, mdPath: paths.mdPath }
 }
 
@@ -282,16 +375,21 @@ async function writeNotesAny(
   target: string,
   notes: TexNote[]
 ): Promise<{ relMdPath: string; mdPath: string }> {
+  const key = makeKey(projectDir, target)
   if (isRemoteReady()) {
     const jsonContent = JSON.stringify(notes, null, 2) + '\n'
     const mdContent = renderNotesMarkdown(target, notes)
-    return await remoteBridge!.call<{ relMdPath: string; mdPath: string }>(
+    const written = await remoteBridge!.call<{ relMdPath: string; mdPath: string }>(
       activeWorkspaceId!,
       'notesWrite',
       { projectDir, target, jsonContent, mdContent }
     )
+    notesCache.set(key, { notes, relMdPath: written.relMdPath, mdPath: written.mdPath, ts: Date.now() })
+    return written
   }
-  return await writeNotes(projectDir, target, notes)
+  const written = await writeNotes(projectDir, target, notes)
+  notesCache.set(key, { notes, relMdPath: written.relMdPath, mdPath: written.mdPath, ts: Date.now() })
+  return written
 }
 
 function normalizeBranch(branch: string | null | undefined): string {
@@ -690,11 +788,15 @@ async function runAndBroadcastCompile(
   }
 
   if (result.hasPdf) {
-    latestWorkDirByKey.set(makeKey(projectDir, target), {
+    const key = makeKey(projectDir, target)
+    latestWorkDirByKey.set(key, {
       workDir: result.workDir,
       isShadow: result.isShadow
     })
+    pdfBytesCache.delete(key)
+    pendingPdfAssembly.delete(key)
   }
+  treeCache.delete(makeKey(projectDir, target))
 
   const { workDir: _ignoredWorkDir, ...publicResult } = result
   if (result.ok) {
@@ -729,12 +831,26 @@ async function runAndBroadcastCompile(
   return publicResult
 }
 
-async function buildWorkspaceState(orca: OrcaWorkerApi): Promise<WorkspaceState> {
+async function buildWorkspaceState(
+  orca: OrcaWorkerApi,
+  options: { fastAgents?: boolean } = {}
+): Promise<WorkspaceState> {
   await refreshWorkspaceInfo(orca)
-  const [agents, settings] = await Promise.all([
-    listLiveAgentsAndTerminals(orca, activeWorkspaceId),
-    readPluginSettings(orca)
-  ])
+  const settings = await readPluginSettings(orca)
+  let agents: LiveAgentSession[]
+  const cachedAgents = activeWorkspaceId ? agentsCache.get(activeWorkspaceId) : undefined
+  if (options.fastAgents && cachedAgents) {
+    agents = cachedAgents.agents
+    if (Date.now() - cachedAgents.ts > 10_000) {
+      triggerBackgroundAgentsRefresh(orca, activeWorkspaceId)
+    }
+  } else if (options.fastAgents && isRemoteReady()) {
+    // Don't block initial tab restore on remote CLI agent enumeration; push agents.updated right after
+    agents = []
+    triggerBackgroundAgentsRefresh(orca, activeWorkspaceId)
+  } else {
+    agents = await listLiveAgentsAndTerminals(orca, activeWorkspaceId)
+  }
   return {
     workspaceId: activeWorkspaceId,
     workspaceName: activeWorkspaceName,
@@ -786,9 +902,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   // --- Panel & Custom Editor RPC Handlers ---
 
   orca.panels.handle('state.get', async (input) => {
-    const req = (input || {}) as { rescan?: boolean }
-    if (req.rescan) cachedProjects = []
-    return await buildWorkspaceState(orca)
+    const req = (input || {}) as { rescan?: boolean; fast?: boolean }
+    if (req.rescan) {
+      cachedProjects = []
+      docMatchCache.clear()
+      treeCache.clear()
+      notesCache.clear()
+      pdfBytesCache.clear()
+      pendingPdfAssembly.clear()
+    }
+    return await buildWorkspaceState(orca, { fastAgents: Boolean(req.fast) })
   })
 
   orca.panels.handle('state.selectWorkspace', async (input) => {
@@ -818,23 +941,52 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('tex.tree', async (input): Promise<{ tree: TexDocNode | null }> => {
-    const req = (input || {}) as { projectDir?: string; target?: string }
+    const req = (input || {}) as { projectDir?: string; target?: string; force?: boolean }
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
     if (!projectDir || !target) return { tree: null }
+    const key = makeKey(projectDir, target)
+    const cached = treeCache.get(key)
+    if (!req.force && cached && Date.now() - cached.ts < 120_000) {
+      return { tree: cached.tree }
+    }
     if (isRemoteReady()) {
-      return await remoteBridge!.call<{ tree: TexDocNode }>(activeWorkspaceId!, 'tree', {
+      const res = await remoteBridge!.call<{ tree: TexDocNode }>(activeWorkspaceId!, 'tree', {
         projectDir,
         target
       })
+      if (res.tree) treeCache.set(key, { tree: res.tree, ts: Date.now() })
+      return res
     }
     const tree = await buildTexDocumentTree(projectDir, target)
+    treeCache.set(key, { tree, ts: Date.now() })
     return { tree }
   })
 
   orca.panels.handle('tex.matchDocument', async (input) => {
-    const req = (input || {}) as { text?: string }
+    const req = (input || {}) as { text?: string; force?: boolean }
     if (typeof req.text !== 'string') return { matched: false }
+
+    const textHash = hashText(req.text)
+    const cachedHit = !req.force ? docMatchCache.get(textHash) : undefined
+    if (
+      cachedHit &&
+      activeWorkspaceId === cachedHit.workspaceId &&
+      cachedProjects.some((p) => p.projectDir === cachedHit.projectDir)
+    ) {
+      activeProjectDir = cachedHit.projectDir
+      activeTarget = cachedHit.target
+      const state = await buildWorkspaceState(orca, { fastAgents: true })
+      return {
+        matched: true,
+        exact: cachedHit.exact,
+        projectDir: cachedHit.projectDir,
+        relFile: cachedHit.relFile,
+        target: cachedHit.target,
+        state
+      }
+    }
+
     // Always refresh workspace list so newly focused or paired workspaces are visible
     await refreshWorkspaceInfo(orca)
 
@@ -881,8 +1033,18 @@ export default function activate(orca: OrcaWorkerApi): void {
         exactHit = await matchTexDocument(cachedProjects, req.text, { allowFuzzy: false })
       }
       if (exactHit) {
+        if (activeWorkspaceId) {
+          docMatchCache.set(textHash, {
+            workspaceId: activeWorkspaceId,
+            projectDir: exactHit.projectDir,
+            relFile: exactHit.relFile,
+            target: exactHit.target,
+            exact: true,
+            ts: Date.now()
+          })
+        }
         await saveActiveSelection(orca, exactHit.projectDir, exactHit.target)
-        const state = await buildWorkspaceState(orca)
+        const state = await buildWorkspaceState(orca, { fastAgents: true })
         return { matched: true, ...exactHit, state }
       }
       trace.push(`activeExact=miss`)
@@ -903,8 +1065,16 @@ export default function activate(orca: OrcaWorkerApi): void {
           activeBranch = ws.branch
           activeIsRemote = false
           cachedProjects = projs
+          docMatchCache.set(textHash, {
+            workspaceId: ws.id,
+            projectDir: hit.projectDir,
+            relFile: hit.relFile,
+            target: hit.target,
+            exact: true,
+            ts: Date.now()
+          })
           await saveActiveSelection(orca, hit.projectDir, hit.target)
-          const state = await buildWorkspaceState(orca)
+          const state = await buildWorkspaceState(orca, { fastAgents: true })
           orca.panels.post('workspace.updated', state)
           return { matched: true, ...hit, state }
         }
@@ -956,8 +1126,16 @@ export default function activate(orca: OrcaWorkerApi): void {
           activeBranch = hitWs.branch
           activeIsRemote = true
           cachedProjects = res.projects || []
+          docMatchCache.set(textHash, {
+            workspaceId: hitWs.id,
+            projectDir: res.projectDir,
+            relFile: res.relFile,
+            target: res.target,
+            exact: Boolean(res.exact),
+            ts: Date.now()
+          })
           await saveActiveSelection(orca, res.projectDir, res.target)
-          const state = await buildWorkspaceState(orca)
+          const state = await buildWorkspaceState(orca, { fastAgents: true })
           orca.panels.post('workspace.updated', state)
           return {
             matched: true,
@@ -1062,6 +1240,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       const st = await fsp.stat(full)
       mtimeMs = st.mtimeMs
     }
+          if (req.projectDir) {
+            for (const key of treeCache.keys()) {
+              if (key.startsWith(req.projectDir + '::')) treeCache.delete(key)
+            }
+          }
     let compileResult = null
     if (req.compile) {
       const target = req.target || activeTarget || 'main.tex'
@@ -1117,10 +1300,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('pdf.meta', async (input): Promise<PdfMeta> => {
-    const req = (input || {}) as { projectDir?: string; target?: string }
+    const req = (input || {}) as { projectDir?: string; target?: string; preferCache?: boolean }
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
-    const chunkSize = isRemoteReady() ? REMOTE_PDF_CHUNK_SIZE : LOCAL_PDF_CHUNK_SIZE
+    const defaultChunkSize = isRemoteReady() ? REMOTE_PDF_CHUNK_SIZE : LOCAL_PDF_CHUNK_SIZE
     if (!projectDir || !target) {
       return {
         exists: false,
@@ -1130,19 +1313,57 @@ export default function activate(orca: OrcaWorkerApi): void {
         size: 0,
         mtimeMs: 0,
         hash: null,
-        chunkSize,
+        chunkSize: defaultChunkSize,
         totalChunks: 0,
         isShadow: false
       }
     }
+    const key = makeKey(projectDir, target)
+    const cached = pdfBytesCache.get(key)
+    if (cached && (req.preferCache || Date.now() - cached.checkedAt < 8_000)) {
+      return {
+        exists: true,
+        projectDir,
+        target,
+        pdfPath: cached.pdfPath,
+        size: cached.size,
+        mtimeMs: cached.mtimeMs,
+        hash: cached.hash,
+        chunkSize: LOCAL_PDF_CHUNK_SIZE,
+        totalChunks: Math.ceil(cached.size / LOCAL_PDF_CHUNK_SIZE),
+        isShadow: cached.isShadow
+      }
+    }
+
     const { workDir, isShadow } = getWorkDirFor(projectDir, target)
     if (isRemoteReady()) {
-      return await remoteBridge!.call<PdfMeta>(activeWorkspaceId!, 'pdfMeta', {
+      const meta = await remoteBridge!.call<PdfMeta>(activeWorkspaceId!, 'pdfMeta', {
         projectDir,
         workDir,
         target,
-        chunkSize
+        chunkSize: REMOTE_PDF_CHUNK_SIZE
       })
+      if (meta.exists && meta.hash && cached && cached.hash === meta.hash) {
+        cached.checkedAt = Date.now()
+        return {
+          ...meta,
+          chunkSize: LOCAL_PDF_CHUNK_SIZE,
+          totalChunks: Math.ceil(cached.size / LOCAL_PDF_CHUNK_SIZE)
+        }
+      }
+      if (meta.exists && meta.hash) {
+        pendingPdfAssembly.set(key, {
+          hash: meta.hash,
+          size: meta.size,
+          mtimeMs: meta.mtimeMs,
+          pdfPath: meta.pdfPath,
+          isShadow: meta.isShadow,
+          chunkSize: meta.chunkSize,
+          totalChunks: meta.totalChunks,
+          chunks: new Map()
+        })
+      }
+      return meta
     }
     let info = await getPdfInfo(workDir, target)
     let usedShadow = isShadow
@@ -1158,8 +1379,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       size: info.size,
       mtimeMs: info.mtimeMs,
       hash: info.hash,
-      chunkSize,
-      totalChunks: info.exists ? Math.ceil(info.size / chunkSize) : 0,
+      chunkSize: LOCAL_PDF_CHUNK_SIZE,
+      totalChunks: info.exists ? Math.ceil(info.size / LOCAL_PDF_CHUNK_SIZE) : 0,
       isShadow: usedShadow
     }
   })
@@ -1170,6 +1391,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       target?: string
       index?: number
       chunkSize?: number
+      hash?: string | null
     }
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
@@ -1179,17 +1401,54 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
+    const key = makeKey(projectDir, target)
+    const cached = pdfBytesCache.get(key)
+    if (cached && (!req.hash || req.hash === cached.hash)) {
+      const chunkSize = Math.min(
+        LOCAL_PDF_CHUNK_SIZE,
+        Math.max(16_384, Number(req.chunkSize) || LOCAL_PDF_CHUNK_SIZE)
+      )
+      const offset = index * chunkSize
+      if (offset >= cached.bytes.byteLength) {
+        return { index, dataBase64: '', byteLength: 0 }
+      }
+      const slice = cached.bytes.subarray(offset, Math.min(cached.bytes.byteLength, offset + chunkSize))
+      return { index, dataBase64: slice.toString('base64'), byteLength: slice.byteLength }
+    }
+
     const { workDir } = getWorkDirFor(projectDir, target)
     if (isRemoteReady()) {
       const chunkSize = Math.min(
         REMOTE_PDF_CHUNK_SIZE,
         Math.max(8192, Number(req.chunkSize) || REMOTE_PDF_CHUNK_SIZE)
       )
-      return await remoteBridge!.call<{ index: number; dataBase64: string; byteLength: number }>(
+      const res = await remoteBridge!.call<{ index: number; dataBase64: string; byteLength: number }>(
         activeWorkspaceId!,
         'pdfChunk',
         { projectDir, workDir, target, index, chunkSize }
       )
+      const pending = pendingPdfAssembly.get(key)
+      if (pending && (!req.hash || pending.hash === req.hash)) {
+        pending.chunks.set(index, Buffer.from(res.dataBase64 || '', 'base64'))
+        if (pending.chunks.size >= pending.totalChunks) {
+          const ordered: Buffer[] = []
+          for (let i = 0; i < pending.totalChunks; i++) {
+            const c = pending.chunks.get(i)
+            if (c) ordered.push(c)
+          }
+          setPdfCache(key, {
+            hash: pending.hash,
+            size: pending.size,
+            mtimeMs: pending.mtimeMs,
+            pdfPath: pending.pdfPath,
+            isShadow: pending.isShadow,
+            bytes: Buffer.concat(ordered),
+            checkedAt: Date.now()
+          })
+          pendingPdfAssembly.delete(key)
+        }
+      }
+      return res
     }
     const chunkSize = Math.min(
       LOCAL_PDF_CHUNK_SIZE,
@@ -1299,17 +1558,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   // --- Notes / Highlights (.texnote compatible) ---
 
   orca.panels.handle('notes.list', async (input) => {
-    const req = (input || {}) as { projectDir?: string; target?: string }
+    const req = (input || {}) as { projectDir?: string; target?: string; force?: boolean }
     const projectDir = req.projectDir || activeProjectDir
     const target = req.target || activeTarget
     if (!projectDir || !target) return { notes: [], mdPath: null, relMdPath: null }
-    return await readNotesAny(projectDir, target)
+    return await readNotesAny(projectDir, target, { force: Boolean(req.force) })
   })
 
   orca.panels.handle('notes.add', async (input) => {
     const req = (input || {}) as {
       projectDir?: string
       target?: string
+      id?: string
       page: number
       quote: string
       rects: NormRect[]
@@ -1326,12 +1586,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
-    const { notes } = await readNotesAny(projectDir, target)
     const now = new Date().toISOString()
     const rects = Array.isArray(req.rects) ? req.rects : []
     const page = Math.max(1, Number(req.page) || 1)
     const note: TexNote = {
-      id: generateNoteId(),
+      id: typeof req.id === 'string' && req.id ? req.id : generateNoteId(),
       page,
       quote: req.quote || '',
       rects,
@@ -1345,6 +1604,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       updatedAt: now,
       ...(req.pdfHash ? { anchorPdf: req.pdfHash } : {})
     }
+    const key = makeKey(projectDir, target)
+    if (isRemoteReady()) {
+      const res = await remoteBridge!.call<{ note: TexNote; relMdPath: string; mdPath: string }>(
+        activeWorkspaceId!,
+        'notesAdd',
+        { projectDir, target, note }
+      )
+      const cached = notesCache.get(key)
+      const nextNotes = cached ? [...cached.notes, note] : (await readNotesAny(projectDir, target, { force: true })).notes
+      notesCache.set(key, { notes: nextNotes, relMdPath: res.relMdPath, mdPath: res.mdPath, ts: Date.now() })
+      orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
+      return { note, notes: nextNotes, relMdPath: res.relMdPath }
+    }
+    const { notes } = await readNotesAny(projectDir, target)
     const nextNotes = [...notes, note]
     const written = await writeNotesAny(projectDir, target, nextNotes)
     orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
@@ -1368,19 +1641,37 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
-    const { notes } = await readNotesAny(projectDir, target)
     const now = new Date().toISOString()
+    const patch: Record<string, unknown> = {
+      ...(typeof req.comment === 'string' ? { comment: req.comment } : {}),
+      ...(req.color ? { color: req.color } : {}),
+      ...(req.status ? { status: req.status } : {}),
+      ...(typeof req.quote === 'string' ? { quote: req.quote } : {}),
+      updatedAt: now
+    }
+    const key = makeKey(projectDir, target)
+    if (isRemoteReady()) {
+      const res = await remoteBridge!.call<{ note: TexNote | null; relMdPath: string; mdPath: string }>(
+        activeWorkspaceId!,
+        'notesUpdate',
+        { projectDir, target, id: req.id, patch }
+      )
+      const cached = notesCache.get(key)
+      let nextNotes: TexNote[]
+      if (cached) {
+        nextNotes = cached.notes.map((n) => (n.id === req.id ? { ...n, ...patch } as TexNote : n))
+      } else {
+        nextNotes = (await readNotesAny(projectDir, target, { force: true })).notes
+      }
+      notesCache.set(key, { notes: nextNotes, relMdPath: res.relMdPath, mdPath: res.mdPath, ts: Date.now() })
+      orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
+      return { note: res.note, notes: nextNotes, relMdPath: res.relMdPath }
+    }
+    const { notes } = await readNotesAny(projectDir, target)
     let updatedNote: TexNote | null = null
     const nextNotes = notes.map((n) => {
       if (n.id !== req.id) return n
-      updatedNote = {
-        ...n,
-        ...(typeof req.comment === 'string' ? { comment: req.comment } : {}),
-        ...(req.color ? { color: req.color } : {}),
-        ...(req.status ? { status: req.status } : {}),
-        ...(typeof req.quote === 'string' ? { quote: req.quote } : {}),
-        updatedAt: now
-      }
+      updatedNote = { ...n, ...patch } as TexNote
       return updatedNote
     })
     const written = await writeNotesAny(projectDir, target, nextNotes)
@@ -1396,6 +1687,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       const err = new Error('projectDir, target, and id are required') as Error & { code?: string }
       err.code = 'invalid_params'
       throw err
+    }
+    const key = makeKey(projectDir, target)
+    if (isRemoteReady()) {
+      const res = await remoteBridge!.call<{ deleted: boolean; relMdPath: string; mdPath: string }>(
+        activeWorkspaceId!,
+        'notesDelete',
+        { projectDir, target, id: req.id }
+      )
+      const cached = notesCache.get(key)
+      const nextNotes = cached
+        ? cached.notes.filter((n) => n.id !== req.id)
+        : (await readNotesAny(projectDir, target, { force: true })).notes
+      notesCache.set(key, { notes: nextNotes, relMdPath: res.relMdPath, mdPath: res.mdPath, ts: Date.now() })
+      orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
+      return { notes: nextNotes, relMdPath: res.relMdPath }
     }
     const { notes } = await readNotesAny(projectDir, target)
     const nextNotes = notes.filter((n) => n.id !== req.id)
@@ -1470,8 +1776,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { sent: false, reason: 'No matching comments to send' }
     }
 
-    await writeNotesAny(projectDir, target, allNotes)
-
     const settings = await readPluginSettings(orca)
     const mode = req.mode || settings.defaultSendMode
     const style = req.style || settings.defaultPromptStyle
@@ -1501,22 +1805,32 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const agents = await listLiveAgentsAndTerminals(orca, activeWorkspaceId)
+    const cachedAgents = activeWorkspaceId ? agentsCache.get(activeWorkspaceId)?.agents : undefined
+    const agents = cachedAgents || (await listLiveAgentsAndTerminals(orca, activeWorkspaceId))
     const targetAgent = agents.find((a) => a.terminalId === req.terminalId)
     const sentIdSet = new Set(selectedNotes.map((n) => n.id))
     const now = new Date().toISOString()
+    const sentRecord = {
+      agent: targetAgent?.agent || null,
+      terminalId: req.terminalId,
+      title: targetAgent?.title || null,
+      at: now,
+      mode
+    }
     const updatedNotes = allNotes.map((n) =>
-      sentIdSet.has(n.id)
-        ? appendSentRecord(n, {
-            agent: targetAgent?.agent || null,
-            terminalId: req.terminalId,
-            title: targetAgent?.title || null,
-            at: now,
-            mode
-          })
-        : n
+      sentIdSet.has(n.id) ? appendSentRecord(n, sentRecord) : n
     )
-    await writeNotesAny(projectDir, target, updatedNotes)
+    const key = makeKey(projectDir, target)
+    if (isRemoteReady()) {
+      const res = await remoteBridge!.call<{ relMdPath: string; mdPath: string }>(
+        activeWorkspaceId!,
+        'notesAppendSent',
+        { projectDir, target, noteIds: Array.from(sentIdSet), record: sentRecord }
+      )
+      notesCache.set(key, { notes: updatedNotes, relMdPath: res.relMdPath, mdPath: res.mdPath, ts: Date.now() })
+    } else {
+      await writeNotesAny(projectDir, target, updatedNotes)
+    }
     orca.panels.post('notes.changed', { projectDir, target, notes: updatedNotes })
 
     try {
@@ -1568,7 +1882,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { launched: false, reason: 'No matching comments to send' }
     }
 
-    await writeNotesAny(projectDir, target, allNotes)
     const settings = await readPluginSettings(orca)
     const prompt = formatNotesForAi({
       workspacePath: activeWorkspacePath,
@@ -1584,18 +1897,27 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const sentIdSet = new Set(selectedNotes.map((n) => n.id))
     const now = new Date().toISOString()
+    const launchRecord = {
+      agent: req.agent,
+      terminalId: launched.terminalId,
+      title: req.agent,
+      at: now,
+      mode: 'launch' as const
+    }
     const updatedNotes = allNotes.map((n) =>
-      sentIdSet.has(n.id)
-        ? appendSentRecord(n, {
-            agent: req.agent,
-            terminalId: launched.terminalId,
-            title: req.agent,
-            at: now,
-            mode: 'launch'
-          })
-        : n
+      sentIdSet.has(n.id) ? appendSentRecord(n, launchRecord) : n
     )
-    await writeNotesAny(projectDir, target, updatedNotes)
+    const key = makeKey(projectDir, target)
+    if (isRemoteReady()) {
+      const res = await remoteBridge!.call<{ relMdPath: string; mdPath: string }>(
+        activeWorkspaceId!,
+        'notesAppendSent',
+        { projectDir, target, noteIds: Array.from(sentIdSet), record: launchRecord }
+      )
+      notesCache.set(key, { notes: updatedNotes, relMdPath: res.relMdPath, mdPath: res.mdPath, ts: Date.now() })
+    } else {
+      await writeNotesAny(projectDir, target, updatedNotes)
+    }
     orca.panels.post('notes.changed', { projectDir, target, notes: updatedNotes })
 
     return {
@@ -1671,6 +1993,17 @@ export default function activate(orca: OrcaWorkerApi): void {
 export async function deactivate(): Promise<void> {
   stopProjectWatchers()
   latestWorkDirByKey.clear()
+  pdfBytesCache.clear()
+  pendingPdfAssembly.clear()
+  notesCache.clear()
+  treeCache.clear()
+  docMatchCache.clear()
+  agentsCache.clear()
+  agentsRefreshInFlight = null
+  manualWorkspaceOverrideId = null
+  cachedProjects = []
+  activeProjectDir = null
+  activeTarget = null
   if (remoteBridge) {
     await remoteBridge.dispose()
     remoteBridge = null

@@ -24,9 +24,12 @@ export class PdfPreviewView {
     this.boxMode = false
     this.notes = []
     this.selectedNoteId = null
-    this.pageEntries = new Map() // pageNum -> { wrap, canvas, textLayer, annotLayer, viewport }
+    this.pageEntries = new Map() // pageNum -> { wrap, canvas, textLayer, annotLayer, viewport, pageNum, rendered, rendering }
     this._renderToken = 0
     this._boxDrag = null
+    this._observer = null
+    this._pendingScrollRatio = null
+    this.onScrollRatioChange = options.onScrollRatioChange || (() => {})
 
     this._bindContainerEvents()
   }
@@ -34,13 +37,21 @@ export class PdfPreviewView {
   _bindContainerEvents() {
     this.scrollContainer.addEventListener('mouseup', (e) => {
       if (this.boxMode) return
-      // Slight delay so browser selection settles
       setTimeout(() => this._handleTextSelection(e), 10)
     })
 
     this.scrollContainer.addEventListener('scroll', () => {
       this._reportVisiblePage()
+      if (this.scrollContainer.scrollHeight > 0 && this.pdfDoc) {
+        this.onScrollRatioChange(this.scrollContainer.scrollTop / this.scrollContainer.scrollHeight)
+      }
     })
+  }
+
+  setPendingScrollRatio(ratio) {
+    if (typeof ratio === 'number' && ratio > 0 && ratio <= 1) {
+      this._pendingScrollRatio = ratio
+    }
   }
 
   setBoxMode(enabled) {
@@ -99,6 +110,10 @@ export class PdfPreviewView {
 
   clear(message = 'No compiled PDF yet. Click Compile to build.') {
     this._renderToken++
+    if (this._observer) {
+      this._observer.disconnect()
+      this._observer = null
+    }
     if (this.pdfDoc) {
       try {
         void this.pdfDoc.destroy()
@@ -120,10 +135,18 @@ export class PdfPreviewView {
   async _renderAllPages({ preserveScroll = true } = {}) {
     if (!this.pdfDoc) return
     const token = ++this._renderToken
+    if (this._observer) {
+      this._observer.disconnect()
+      this._observer = null
+    }
+
     const prevScrollRatio =
-      preserveScroll && this.scrollContainer.scrollHeight > 0
-        ? this.scrollContainer.scrollTop / this.scrollContainer.scrollHeight
-        : 0
+      this._pendingScrollRatio != null
+        ? this._pendingScrollRatio
+        : preserveScroll && this.scrollContainer.scrollHeight > 0
+          ? this.scrollContainer.scrollTop / this.scrollContainer.scrollHeight
+          : 0
+    this._pendingScrollRatio = null
 
     const firstPage = await this.pdfDoc.getPage(1)
     if (token !== this._renderToken) return
@@ -138,29 +161,25 @@ export class PdfPreviewView {
     this.scrollContainer.innerHTML = ''
 
     const total = this.pdfDoc.numPages
+    const firstViewport = firstPage.getViewport({ scale: this.scale })
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
 
+    // Create lightweight placeholders for all pages immediately so total scroll height is exact
+    const frag = document.createDocumentFragment()
     for (let pageNum = 1; pageNum <= total; pageNum++) {
-      if (token !== this._renderToken) return
-      const page = pageNum === 1 ? firstPage : await this.pdfDoc.getPage(pageNum)
-      if (token !== this._renderToken) return
-
-      const viewport = page.getViewport({ scale: this.scale })
       const wrap = document.createElement('div')
       wrap.className = 'pdf-page-wrap' + (this.boxMode ? ' box-mode' : '')
       wrap.dataset.page = String(pageNum)
-      wrap.style.width = `${Math.floor(viewport.width)}px`
-      wrap.style.height = `${Math.floor(viewport.height)}px`
+      wrap.style.width = `${Math.floor(firstViewport.width)}px`
+      wrap.style.height = `${Math.floor(firstViewport.height)}px`
 
       const canvas = document.createElement('canvas')
-      canvas.width = Math.floor(viewport.width * dpr)
-      canvas.height = Math.floor(viewport.height * dpr)
-      canvas.style.width = `${Math.floor(viewport.width)}px`
-      canvas.style.height = `${Math.floor(viewport.height)}px`
+      canvas.style.width = `${Math.floor(firstViewport.width)}px`
+      canvas.style.height = `${Math.floor(firstViewport.height)}px`
 
       const textLayer = document.createElement('div')
       textLayer.className = 'textLayer'
-      textLayer.style.setProperty('--scale-factor', String(viewport.scale))
+      textLayer.style.setProperty('--scale-factor', String(firstViewport.scale))
 
       const annotLayer = document.createElement('div')
       annotLayer.className = 'annot-layer'
@@ -170,15 +189,92 @@ export class PdfPreviewView {
       label.textContent = `${pageNum} / ${total}`
 
       wrap.append(canvas, textLayer, annotLayer, label)
-      this.scrollContainer.append(wrap)
+      frag.append(wrap)
 
-      const entry = { wrap, canvas, textLayer, annotLayer, viewport, pageNum }
+      const entry = {
+        wrap,
+        canvas,
+        textLayer,
+        annotLayer,
+        viewport: firstViewport,
+        pageNum,
+        rendered: false,
+        rendering: false,
+        dpr
+      }
       this.pageEntries.set(pageNum, entry)
       this._bindPageInteractions(entry)
+      this._renderPageNotes(entry)
+    }
+    this.scrollContainer.append(frag)
 
-      const ctx = canvas.getContext('2d')
+    // Restore scroll position immediately before rendering visible pages
+    if (prevScrollRatio > 0 && this.scrollContainer.scrollHeight > 0) {
+      this.scrollContainer.scrollTop = Math.round(prevScrollRatio * this.scrollContainer.scrollHeight)
+    }
+    this._reportVisiblePage()
+
+    // Render pages intersecting viewport (+ 700px lookahead) first, lazily render others on scroll
+    if (typeof IntersectionObserver !== 'undefined') {
+      this._observer = new IntersectionObserver(
+        (entries) => {
+          for (const item of entries) {
+            if (!item.isIntersecting) continue
+            const pNum = Number(item.target.dataset.page)
+            const entry = this.pageEntries.get(pNum)
+            if (entry && !entry.rendered && !entry.rendering) {
+              void this._renderSinglePage(entry, token)
+            }
+          }
+        },
+        { root: this.scrollContainer, rootMargin: '700px 0px' }
+      )
+      for (const entry of this.pageEntries.values()) {
+        this._observer.observe(entry.wrap)
+      }
+    }
+
+    // Eagerly render currently visible page and its neighbors immediately
+    const viewTop = this.scrollContainer.scrollTop
+    const viewBottom = viewTop + Math.max(400, this.scrollContainer.clientHeight)
+    const eager = []
+    for (const entry of this.pageEntries.values()) {
+      const top = entry.wrap.offsetTop
+      const bottom = top + entry.wrap.offsetHeight
+      if (bottom >= viewTop - 400 && top <= viewBottom + 600) {
+        eager.push(entry)
+      }
+    }
+    if (eager.length === 0 && this.pageEntries.has(1)) {
+      eager.push(this.pageEntries.get(1))
+    }
+    for (const entry of eager) {
+      if (token !== this._renderToken) return
+      await this._renderSinglePage(entry, token)
+    }
+  }
+
+  async _renderSinglePage(entry, token) {
+    if (!this.pdfDoc || token !== this._renderToken || entry.rendered || entry.rendering) return
+    entry.rendering = true
+    try {
+      const page = await this.pdfDoc.getPage(entry.pageNum)
+      if (token !== this._renderToken) return
+      const viewport = page.getViewport({ scale: this.scale })
+      entry.viewport = viewport
+      const w = Math.floor(viewport.width)
+      const h = Math.floor(viewport.height)
+      entry.wrap.style.width = `${w}px`
+      entry.wrap.style.height = `${h}px`
+      entry.canvas.width = Math.floor(viewport.width * entry.dpr)
+      entry.canvas.height = Math.floor(viewport.height * entry.dpr)
+      entry.canvas.style.width = `${w}px`
+      entry.canvas.style.height = `${h}px`
+      entry.textLayer.style.setProperty('--scale-factor', String(viewport.scale))
+
+      const ctx = entry.canvas.getContext('2d')
       if (ctx) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.setTransform(entry.dpr, 0, 0, entry.dpr, 0, 0)
         await page.render({ canvasContext: ctx, viewport }).promise
       }
       if (token !== this._renderToken) return
@@ -186,23 +282,22 @@ export class PdfPreviewView {
       try {
         const textContent = await page.getTextContent()
         if (token !== this._renderToken) return
+        entry.textLayer.innerHTML = ''
         const tl = new pdfjsLib.TextLayer({
           textContentSource: textContent,
-          container: textLayer,
+          container: entry.textLayer,
           viewport
         })
         await tl.render()
       } catch {
-        // continue even if a page has no extractable text layer
+        // continue even if page has no extractable text layer
       }
 
+      entry.rendered = true
       this._renderPageNotes(entry)
+    } finally {
+      entry.rendering = false
     }
-
-    if (preserveScroll && prevScrollRatio > 0) {
-      this.scrollContainer.scrollTop = Math.round(prevScrollRatio * this.scrollContainer.scrollHeight)
-    }
-    this._reportVisiblePage()
   }
 
   _bindPageInteractions(entry) {

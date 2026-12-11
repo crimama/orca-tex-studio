@@ -6,7 +6,7 @@ import * as zlib from 'node:zlib'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { LiveAgentSession } from './protocol'
 
-export const REMOTE_PDF_CHUNK_SIZE = 131_072 // 128 KiB raw -> read smoothly via cursor-based terminal.read streaming
+export const REMOTE_PDF_CHUNK_SIZE = 262_144 // 256 KiB raw -> streamed via cursor-based terminal.read
 
 // Self-contained Python 3 helper executed on the remote workspace host (e.g., Linux server)
 export const REMOTE_HELPER_PY = String.raw`#!/usr/bin/env python3
@@ -646,6 +646,55 @@ def op_notes_chunk(req):
     chunk = payload[offset:offset + 98304]
     return {"data": base64.b64encode(chunk).decode("ascii"), "digest": digest, "total": len(payload), "gzip": True}
 
+def render_notes_md(target: str, notes: list) -> str:
+    pdf_name = f"{target_stem(target)}.pdf"
+    lines = [f"# PDF memos on {pdf_name}", ""]
+    if not notes:
+        return "\n".join(lines)
+    for idx, note in enumerate(notes, 1):
+        meta = [f"page {note.get('page', 1)}", note.get("status", "open")]
+        color = note.get("color")
+        if color and color != "yellow":
+            meta.append(str(color))
+        lines.append(f"## Memo {idx} ({', '.join(meta)})")
+        src = note.get("source")
+        if isinstance(src, dict) and src.get("path"):
+            line = src.get("line", 1)
+            end_line = src.get("endLine")
+            line_spec = f"{line}-{end_line}" if end_line and end_line != line else f"{line}"
+            lines.append(f"Source: {src['path']}:{line_spec}")
+        quote = (note.get("quote") or "").strip()
+        if quote:
+            for ql in quote.splitlines():
+                lines.append(f"> {ql}")
+            lines.append("")
+        comment = (note.get("comment") or "").strip()
+        if comment:
+            lines.append(comment)
+            lines.append("")
+        else:
+            lines.append("(Highlight only — no comment text)")
+            lines.append("")
+    return "\n".join(lines)
+
+def write_notes_atomic(project_dir: str, target: str, notes: list):
+    pdir = Path(project_dir)
+    stem = target_stem(target)
+    jname = "notes.json" if stem == "main" else f"notes-{stem}.json"
+    mname = "notes.md" if stem == "main" else f"notes-{stem}.md"
+    td = pdir / ".texnote"
+    td.mkdir(parents=True, exist_ok=True)
+    jp = td / jname
+    mp = td / mname
+    pid = os.getpid()
+    tmp_j = td / f"{jname}.tmp-{pid}"
+    tmp_m = td / f"{mname}.tmp-{pid}"
+    tmp_j.write_text(json.dumps(notes, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    tmp_j.replace(jp)
+    tmp_m.write_text(render_notes_md(target, notes), "utf-8")
+    tmp_m.replace(mp)
+    return {"relMdPath": f".texnote/{mname}", "mdPath": str(mp)}
+
 def op_notes_write(req):
     pdir = Path(req["projectDir"])
     stem = target_stem(req["target"])
@@ -656,6 +705,56 @@ def op_notes_write(req):
     (td / jname).write_text(req["jsonContent"], "utf-8")
     (td / mname).write_text(req["mdContent"], "utf-8")
     return {"ok": True, "relMdPath": f".texnote/{mname}", "mdPath": str(td / mname)}
+
+def op_notes_add(req):
+    cur = op_notes_read(req)
+    notes = list(cur["notes"])
+    note = req["note"]
+    notes.append(note)
+    written = write_notes_atomic(req["projectDir"], req["target"], notes)
+    return {"note": note, "count": len(notes), **written}
+
+def op_notes_update(req):
+    cur = op_notes_read(req)
+    notes = list(cur["notes"])
+    target_id = req["id"]
+    patch = req.get("patch") or {}
+    updated = None
+    next_notes = []
+    for n in notes:
+        if n.get("id") == target_id:
+            merged = dict(n)
+            merged.update(patch)
+            updated = merged
+            next_notes.append(merged)
+        else:
+            next_notes.append(n)
+    written = write_notes_atomic(req["projectDir"], req["target"], next_notes)
+    return {"note": updated, "count": len(next_notes), **written}
+
+def op_notes_delete(req):
+    cur = op_notes_read(req)
+    target_id = req["id"]
+    next_notes = [n for n in cur["notes"] if n.get("id") != target_id]
+    written = write_notes_atomic(req["projectDir"], req["target"], next_notes)
+    return {"deleted": True, "count": len(next_notes), **written}
+
+def op_notes_append_sent(req):
+    cur = op_notes_read(req)
+    id_set = set(req.get("noteIds") or [])
+    rec = req["record"]
+    next_notes = []
+    for n in cur["notes"]:
+        if n.get("id") in id_set:
+            merged = dict(n)
+            prev = merged.get("sentTo")
+            merged["sentTo"] = (list(prev) if isinstance(prev, list) else []) + [rec]
+            merged["updatedAt"] = rec.get("at")
+            next_notes.append(merged)
+        else:
+            next_notes.append(n)
+    written = write_notes_atomic(req["projectDir"], req["target"], next_notes)
+    return {"count": len(next_notes), **written}
 
 def op_write_target(req):
     write_saved_target(req["projectDir"], req["target"])
@@ -680,6 +779,10 @@ OPS = {
     "notesRead": op_notes_read,
     "notesChunk": op_notes_chunk,
     "notesWrite": op_notes_write,
+    "notesAdd": op_notes_add,
+    "notesUpdate": op_notes_update,
+    "notesDelete": op_notes_delete,
+    "notesAppendSent": op_notes_append_sent,
     "writeTarget": op_write_target,
 }
 
@@ -788,6 +891,8 @@ export class RemoteWorkspaceBridge {
   private readonly helperB64Path = this.helperPath + '.gz.b64'
   private terminalByWorkspace = new Map<string, string>()
   private envByWorkspace = new Map<string, string>()
+  private lastVerifiedAtByTerminal = new Map<string, number>()
+  private lastCursorByTerminal = new Map<string, number | string>()
   private queue: Promise<unknown> = Promise.resolve()
   private cliTerminals = new Map<string, string>()
   private readonly runCli: CliRunner
@@ -937,15 +1042,24 @@ export class RemoteWorkspaceBridge {
     return result.result
   }
 
-  private async ensureTerminal(workspaceId: string): Promise<string> {
+  private async ensureTerminal(workspaceId: string, forceVerify = false): Promise<string> {
     const existing = this.terminalByWorkspace.get(workspaceId)
     if (existing) {
+      const lastOk = this.lastVerifiedAtByTerminal.get(existing) || 0
+      if (!forceVerify && Date.now() - lastOk < 30_000) {
+        return existing
+      }
       try {
         const state = await this.terminalCall('terminal.read', { terminalId: existing, maxLines: 5 })
         if (state.status === 'exited') throw new Error('Remote helper terminal has exited')
+        this.lastVerifiedAtByTerminal.set(existing, Date.now())
+        if (state.latestCursor != null) this.lastCursorByTerminal.set(existing, state.latestCursor)
+        else if (state.nextCursor != null) this.lastCursorByTerminal.set(existing, state.nextCursor)
         return existing
       } catch {
         this.terminalByWorkspace.delete(workspaceId)
+        this.lastVerifiedAtByTerminal.delete(existing)
+        this.lastCursorByTerminal.delete(existing)
       }
     }
 
@@ -997,15 +1111,15 @@ export class RemoteWorkspaceBridge {
       throw new Error('Timed out waiting for remote workspace shell to become ready')
     }
 
-    // 2. Upload gzip-compressed helper in small ~1.8 KB chunks so PTY buffers never truncate
+    // 2. Upload gzip-compressed helper in ~3.2 KB chunks (strictly <= 4096 chars for Orca terminal.sendText)
     const gzB64 = zlib.gzipSync(Buffer.from(REMOTE_HELPER_PY, 'utf8')).toString('base64')
-    const chunkChars = 1800
+    const chunkChars = 3200
     await this.terminalCall('terminal.sendText', {
       terminalId,
       text: `rm -f ${this.helperB64Path} ${this.helperPath}`,
       enter: true
     })
-    await sleep(80)
+    await sleep(45)
 
     for (let offset = 0; offset < gzB64.length; offset += chunkChars) {
       const part = wrapLines(gzB64.slice(offset, offset + chunkChars), 72)
@@ -1057,10 +1171,124 @@ export class RemoteWorkspaceBridge {
       const read = await this.terminalCall('terminal.read', { terminalId, maxLines: 60 })
       const joined = stripAnsi((read.lines || []).join('\n'))
       if (joined.includes(bootOut)) {
+        this.lastVerifiedAtByTerminal.set(terminalId, Date.now())
+        if (read.latestCursor != null) this.lastCursorByTerminal.set(terminalId, read.latestCursor)
+        else if (read.nextCursor != null) this.lastCursorByTerminal.set(terminalId, read.nextCursor)
         return terminalId
       }
     }
     throw new Error('Timed out decompressing TeX Studio remote helper (is python3 available on remote host?)')
+  }
+
+  private async runOnce<T>(
+    workspaceId: string,
+    op: string,
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+    forceVerify: boolean
+  ): Promise<T> {
+    const terminalId = await this.ensureTerminal(workspaceId, forceVerify)
+    const reqId = crypto.randomBytes(5).toString('hex')
+    const startMarker = `<<<TS_B_${reqId}>>>`
+    const endMarker = `<<<TS_E_${reqId}>>>`
+    const rawB64 = zlib.gzipSync(Buffer.from(JSON.stringify({ op, ...payload }), 'utf8')).toString('base64')
+
+    let cmd: string
+    if (rawB64.length <= 3200) {
+      const reqB64 = wrapLines(rawB64, 72)
+      cmd = [
+        `python3 ${this.helperPath} ${reqId} <<'__TS_REQ_${reqId}__'`,
+        reqB64,
+        `__TS_REQ_${reqId}__`
+      ].join('\n')
+    } else {
+      const reqFile = `/tmp/orca-ts-req-${reqId}.b64`
+      await this.terminalCall('terminal.sendText', {
+        terminalId,
+        text: `rm -f ${reqFile}`,
+        enter: true
+      })
+      await sleep(35)
+      for (let offset = 0; offset < rawB64.length; offset += 3200) {
+        const part = wrapLines(rawB64.slice(offset, offset + 3200), 72)
+        const stTok = crypto.randomBytes(3).toString('hex')
+        const stOut = `TS_RC_${stTok}_OK`
+        await this.terminalCall('terminal.sendText', {
+          terminalId,
+          text: `cat <<'__TS_RC__' >> ${reqFile}\n${part}\n__TS_RC__\nprintf 'TS_RC_%s_OK\\n' '${stTok}'`,
+          enter: true
+        })
+        const stepDl = Date.now() + 10_000
+        let ok = false
+        while (Date.now() < stepDl) {
+          await sleep(45)
+          const read = await this.terminalCall('terminal.read', { terminalId, maxLines: 40 })
+          if (stripAnsi((read.lines || []).join('\n')).includes(stOut)) {
+            if (read.latestCursor != null) this.lastCursorByTerminal.set(terminalId, read.latestCursor)
+            else if (read.nextCursor != null) this.lastCursorByTerminal.set(terminalId, read.nextCursor)
+            ok = true
+            break
+          }
+        }
+        if (!ok) throw new Error(`Timed out staging remote payload for ${op}`)
+      }
+      cmd = `python3 ${this.helperPath} ${reqId} < ${reqFile} && rm -f ${reqFile}`
+    }
+
+    // Reuse cached cursor when available to save an extra baseline CLI round-trip
+    let cursor: number | string | undefined = this.lastCursorByTerminal.get(terminalId)
+    if (cursor == null && this.cliTerminals.has(terminalId)) {
+      const baseline = await this.terminalCall('terminal.read', { terminalId, maxLines: 1 })
+      cursor = baseline.latestCursor ?? baseline.nextCursor
+    }
+    let output = ''
+    await this.terminalCall('terminal.sendText', {
+      terminalId,
+      text: cmd,
+      enter: true
+    })
+
+    const deadline = Date.now() + timeoutMs
+    let pollMs = 35
+    while (Date.now() < deadline) {
+      await sleep(pollMs)
+      pollMs = Math.min(220, pollMs + 25)
+      const read = await this.terminalCall('terminal.read', {
+        terminalId,
+        maxLines: 2000,
+        cursor
+      })
+      if (read.status === 'exited') {
+        throw new Error('Remote helper terminal exited mid-request')
+      }
+      if (cursor != null && read.truncated) throw new Error('Remote terminal output was truncated')
+      const lines = stripAnsi((read.lines || []).join('\n'))
+      if (cursor == null || read.nextCursor == null) output = lines
+      else {
+        output += lines + '\n'
+        cursor = read.nextCursor
+        this.lastCursorByTerminal.set(terminalId, cursor)
+      }
+      const joined = output
+      const endIdx = joined.lastIndexOf(endMarker)
+      if (endIdx < 0) continue
+      const startIdx = joined.lastIndexOf(startMarker, endIdx)
+      if (startIdx < 0) continue
+      const b64Body = joined
+        .slice(startIdx + startMarker.length, endIdx)
+        .replace(/\s+/g, '')
+      const parsed = JSON.parse(Buffer.from(b64Body, 'base64').toString('utf8')) as {
+        ok: boolean
+        result?: T
+        error?: string
+      }
+      this.lastVerifiedAtByTerminal.set(terminalId, Date.now())
+      if (!parsed.ok) {
+        throw new Error(parsed.error || `Remote op ${op} failed`)
+      }
+      return parsed.result as T
+    }
+    throw new Error(`Remote op '${op}' timed out after ${Math.round(timeoutMs / 1000)}s`)
   }
 
   call<T = unknown>(
@@ -1070,98 +1298,25 @@ export class RemoteWorkspaceBridge {
     timeoutMs = 150_000
   ): Promise<T> {
     const run = async (): Promise<T> => {
-      const terminalId = await this.ensureTerminal(workspaceId)
-      const reqId = crypto.randomBytes(5).toString('hex')
-      const startMarker = `<<<TS_B_${reqId}>>>`
-      const endMarker = `<<<TS_E_${reqId}>>>`
-      const rawB64 = zlib.gzipSync(Buffer.from(JSON.stringify({ op, ...payload }), 'utf8')).toString('base64')
-
-      let cmd: string
-      if (rawB64.length <= 1800) {
-        const reqB64 = wrapLines(rawB64, 72)
-        cmd = [
-          `python3 ${this.helperPath} ${reqId} <<'__TS_REQ_${reqId}__'`,
-          reqB64,
-          `__TS_REQ_${reqId}__`
-        ].join('\n')
-      } else {
-        // Large payload (e.g. saving a long .tex file or live overlay): stage in 1.8 KB chunks
-        const reqFile = `/tmp/orca-ts-req-${reqId}.b64`
-        await this.terminalCall('terminal.sendText', {
-          terminalId,
-          text: `rm -f ${reqFile}`,
-          enter: true
-        })
-        await sleep(50)
-        for (let offset = 0; offset < rawB64.length; offset += 1800) {
-          const part = wrapLines(rawB64.slice(offset, offset + 1800), 72)
-          const stTok = crypto.randomBytes(3).toString('hex')
-          const stOut = `TS_RC_${stTok}_OK`
-          await this.terminalCall('terminal.sendText', {
-            terminalId,
-            text: `cat <<'__TS_RC__' >> ${reqFile}\n${part}\n__TS_RC__\nprintf 'TS_RC_%s_OK\\n' '${stTok}'`,
-            enter: true
-          })
-          const stepDl = Date.now() + 10_000
-          let ok = false
-          while (Date.now() < stepDl) {
-            await sleep(60)
-            const read = await this.terminalCall('terminal.read', { terminalId, maxLines: 40 })
-            if (stripAnsi((read.lines || []).join('\n')).includes(stOut)) {
-              ok = true
-              break
-            }
+      try {
+        return await this.runOnce<T>(workspaceId, op, payload, timeoutMs, false)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        // If a cached terminal died or truncated while idle, recreate once and retry cleanly
+        if (
+          this.terminalByWorkspace.has(workspaceId) &&
+          /exited|not found|truncated|closed|EPIPE/i.test(msg)
+        ) {
+          const deadId = this.terminalByWorkspace.get(workspaceId)
+          this.terminalByWorkspace.delete(workspaceId)
+          if (deadId) {
+            this.lastVerifiedAtByTerminal.delete(deadId)
+            this.lastCursorByTerminal.delete(deadId)
           }
-          if (!ok) throw new Error(`Timed out staging remote payload for ${op}`)
+          return await this.runOnce<T>(workspaceId, op, payload, timeoutMs, true)
         }
-        cmd = `python3 ${this.helperPath} ${reqId} < ${reqFile} && rm -f ${reqFile}`
+        throw err
       }
-
-      const baseline = await this.terminalCall('terminal.read', { terminalId, maxLines: 1 })
-      let cursor = baseline.latestCursor ?? baseline.nextCursor
-      let output = ''
-      await this.terminalCall('terminal.sendText', {
-        terminalId,
-        text: cmd,
-        enter: true
-      })
-
-      const deadline = Date.now() + timeoutMs
-      let pollMs = 80
-      while (Date.now() < deadline) {
-        await sleep(pollMs)
-        pollMs = Math.min(260, pollMs + 25)
-        const read = await this.terminalCall('terminal.read', {
-          terminalId,
-          maxLines: 2000,
-          cursor
-        })
-        if (cursor != null && read.truncated) throw new Error('Remote terminal output was truncated')
-        const lines = stripAnsi((read.lines || []).join('\n'))
-        if (cursor == null || read.nextCursor == null) output = lines
-        else {
-          output += lines + '\n'
-          cursor = read.nextCursor
-        }
-        const joined = output
-        const endIdx = joined.lastIndexOf(endMarker)
-        if (endIdx < 0) continue
-        const startIdx = joined.lastIndexOf(startMarker, endIdx)
-        if (startIdx < 0) continue
-        const b64Body = joined
-          .slice(startIdx + startMarker.length, endIdx)
-          .replace(/\s+/g, '')
-        const parsed = JSON.parse(Buffer.from(b64Body, 'base64').toString('utf8')) as {
-          ok: boolean
-          result?: T
-          error?: string
-        }
-        if (!parsed.ok) {
-          throw new Error(parsed.error || `Remote op ${op} failed`)
-        }
-        return parsed.result as T
-      }
-      throw new Error(`Remote op '${op}' timed out after ${Math.round(timeoutMs / 1000)}s`)
     }
 
     const next = this.queue.then(run, run)

@@ -47,7 +47,37 @@ let texEditor = null
 let pdfView = null
 let pdfLoadPromise = null
 let pdfLoadRequested = false
+let pdfLoadPreferCache = false
+let viewSaveTimer = null
+let lastScrollRatio = 0
 const refs = {}
+
+function makeLocalNoteId() {
+  return `memo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function scheduleSaveViewState() {
+  if (viewSaveTimer) clearTimeout(viewSaveTimer)
+  viewSaveTimer = setTimeout(() => {
+    viewSaveTimer = null
+    if (!orca?.storage) return
+    const payload = {
+      projectDir: state.projectDir,
+      target: state.target,
+      engine: state.engine,
+      sendMode: state.sendMode,
+      promptStyle: state.promptStyle,
+      selectedTerminalId: state.selectedTerminalId,
+      showTreeSidebar: state.showTreeSidebar,
+      showNotesDrawer: state.showNotesDrawer,
+      panelTab: state.panelTab,
+      zoom: pdfView ? pdfView.scale : 1.15,
+      fitWidth: pdfView ? pdfView.fitWidth : true,
+      scrollRatio: lastScrollRatio
+    }
+    void orca.storage.set(`ui-view:${MODE}`, payload).catch(() => {})
+  }, 350)
+}
 
 function isEditingTabSessionFile() {
   return Boolean(
@@ -429,6 +459,10 @@ function buildShell() {
       refs.zoomLabel.textContent = `${info.zoom}%`
       refs.pageLabel.textContent =
         info.totalPages > 0 ? `${info.currentPage} / ${info.totalPages}` : '0 / 0'
+    },
+    onScrollRatioChange: (ratio) => {
+      lastScrollRatio = ratio
+      scheduleSaveViewState()
     }
   })
 
@@ -465,10 +499,11 @@ function bindControls() {
     refs.btnToggleTree.addEventListener('click', () => {
       state.showTreeSidebar = !state.showTreeSidebar
       applyLayoutVisibility()
+      scheduleSaveViewState()
     })
   }
 
-  refs.btnRefreshTree.addEventListener('click', () => void loadDocumentTree())
+  refs.btnRefreshTree.addEventListener('click', () => void loadDocumentTree({ force: true }))
 
   refs.btnSaveLinked.addEventListener('click', () => {
     void saveLinkedFile(texEditor.getValue(), true)
@@ -506,6 +541,7 @@ function bindControls() {
 
   refs.selEngine.addEventListener('change', () => {
     state.engine = refs.selEngine.value
+    scheduleSaveViewState()
   })
 
   refs.btnCompile.addEventListener('click', async () => {
@@ -549,6 +585,7 @@ function bindControls() {
     refs.btnToggleNotes.addEventListener('click', () => {
       state.showNotesDrawer = !state.showNotesDrawer
       applyLayoutVisibility()
+      scheduleSaveViewState()
     })
   }
   if (refs.btnRescan) {
@@ -568,9 +605,18 @@ function bindControls() {
     void runSyncTexToPdf(pos.line, pos.column)
   })
 
-  refs.btnZoomOut.addEventListener('click', () => void pdfView.setScale(pdfView.scale - 0.15))
-  refs.btnZoomIn.addEventListener('click', () => void pdfView.setScale(pdfView.scale + 0.15))
-  refs.btnZoomFit.addEventListener('click', () => void pdfView.zoomFitWidth())
+  refs.btnZoomOut.addEventListener('click', () => {
+    void pdfView.setScale(pdfView.scale - 0.15)
+    scheduleSaveViewState()
+  })
+  refs.btnZoomIn.addEventListener('click', () => {
+    void pdfView.setScale(pdfView.scale + 0.15)
+    scheduleSaveViewState()
+  })
+  refs.btnZoomFit.addEventListener('click', () => {
+    void pdfView.zoomFitWidth()
+    scheduleSaveViewState()
+  })
   refs.btnBoxMode.addEventListener('click', () => {
     state.boxMode = !state.boxMode
     refs.btnBoxMode.classList.toggle('active', state.boxMode)
@@ -580,13 +626,16 @@ function bindControls() {
 
   refs.selAgent.addEventListener('change', () => {
     state.selectedTerminalId = refs.selAgent.value
+    scheduleSaveViewState()
   })
   refs.btnRefreshAgents.addEventListener('click', () => void refreshAgents())
   refs.selSendMode.addEventListener('change', () => {
     state.sendMode = refs.selSendMode.value
+    scheduleSaveViewState()
   })
   refs.selPromptStyle.addEventListener('change', () => {
     state.promptStyle = refs.selPromptStyle.value
+    scheduleSaveViewState()
   })
   refs.btnSendAi.addEventListener('click', () => void sendSelectedOrOpenNotesToAi())
   refs.btnCopyPrompt.addEventListener('click', () => void copySelectedOrOpenPrompt())
@@ -645,6 +694,7 @@ function switchPanelTab(tab) {
     })
   }
   applyLayoutVisibility()
+  scheduleSaveViewState()
   if (tab === 'tex' && !state.activeRelFile) {
     const proj = getActiveProject()
     const firstFile = state.target || proj?.files?.[0]
@@ -953,7 +1003,7 @@ async function saveLinkedFile(content, compile) {
   }
 }
 
-async function loadDocumentTree() {
+async function loadDocumentTree({ force = false } = {}) {
   if (!state.projectDir || !state.target) {
     state.docTree = null
     renderTreeUI()
@@ -962,7 +1012,8 @@ async function loadDocumentTree() {
   try {
     const res = await orca.plugin.request('tex.tree', {
       projectDir: state.projectDir,
-      target: state.target
+      target: state.target,
+      force
     })
     state.docTree = res.tree || null
     renderTreeUI()
@@ -1292,57 +1343,99 @@ function closeSelectionPopover() {
   }
 }
 
-let savingSelectionNote = false
-
 async function commitSelectionNote({ sendToAi, highlightOnly }) {
-  if (savingSelectionNote) return
   const sel = state.pendingSelection
   if (!sel || !state.projectDir || !state.target) return
   const comment = highlightOnly ? '' : refs.popoverComment.value.trim()
   const color = state.popoverColor
   const source = state.popoverSource
-  savingSelectionNote = true
+  const projectDir = state.projectDir
+  const target = state.target
+  const optimisticId = makeLocalNoteId()
+  const now = new Date().toISOString()
+
+  const optimisticNote = {
+    id: optimisticId,
+    page: sel.page,
+    quote: sel.quote || '',
+    rects: sel.rects || [],
+    highlights: (sel.rects || []).length > 0 ? [{ page: sel.page, rects: sel.rects }] : [],
+    comment,
+    color,
+    kind: sel.kind || 'text',
+    source,
+    status: 'open',
+    createdAt: now,
+    updatedAt: now
+  }
+
+  // Instant optimistic UI: close popover and paint highlight + card in 0ms
+  closeSelectionPopover()
+  state.notes = [...state.notes, optimisticNote]
+  state.selectedNoteId = optimisticId
+  pdfView.setNotes(state.notes, state.selectedNoteId)
+  renderNotesUI()
 
   try {
-    const res = await orca.plugin.request('notes.add', {
-      projectDir: state.projectDir,
-      target: state.target,
-      page: sel.page,
-      quote: sel.quote,
-      rects: sel.rects,
-      comment,
-      color,
-      kind: sel.kind || 'text',
-      source,
-      pdfHash: state.pdfHash
-    }, { timeoutMs: 120_000 })
-    if (state.pendingSelection === sel) closeSelectionPopover()
-    state.notes = res.notes || []
-    state.relMdPath = res.relMdPath || state.relMdPath
-    state.selectedNoteId = res.note?.id || null
-    pdfView.setNotes(state.notes, state.selectedNoteId)
-    renderNotesUI()
+    const res = await orca.plugin.request(
+      'notes.add',
+      {
+        id: optimisticId,
+        projectDir,
+        target,
+        page: sel.page,
+        quote: sel.quote,
+        rects: sel.rects,
+        comment,
+        color,
+        kind: sel.kind || 'text',
+        source,
+        pdfHash: state.pdfHash
+      },
+      { timeoutMs: 120_000 }
+    )
+    if (state.projectDir === projectDir && state.target === target) {
+      state.notes = res.notes || state.notes
+      state.relMdPath = res.relMdPath || state.relMdPath
+      pdfView.setNotes(state.notes, state.selectedNoteId)
+      renderNotesUI()
+    }
     if (sendToAi && res.note?.id) {
       await sendNotesToAi([res.note.id])
     } else {
-      showToast(comment ? 'Comment saved & synced to .texnote' : 'Highlight saved')
+      showToast(comment ? 'Comment saved' : 'Highlight saved', 1800)
     }
   } catch (err) {
-    showToast(`Failed to save note: ${err.message || err}`)
-  } finally {
-    savingSelectionNote = false
+    // Roll back optimistic note and restore popover with user's typed comment
+    if (state.projectDir === projectDir && state.target === target) {
+      state.notes = state.notes.filter((n) => n.id !== optimisticId)
+      if (state.selectedNoteId === optimisticId) state.selectedNoteId = null
+      pdfView.setNotes(state.notes, state.selectedNoteId)
+      renderNotesUI()
+    }
+    await openSelectionPopover(sel)
+    refs.popoverComment.value = comment
+    showToast(`Failed to save note: ${err.message || err}`, 4000)
   }
 }
 
 // --- Worker RPC Operations ---
 
-async function loadInitialState({ rescan = false, loadContent = true } = {}) {
+async function loadInitialState({ rescan = false, loadContent = true, preferCache = false } = {}) {
   try {
-    const ws = await orca.plugin.request('state.get', { rescan }, { timeoutMs: 60_000 })
+    const ws = await orca.plugin.request(
+      'state.get',
+      { rescan, fast: preferCache && !rescan },
+      { timeoutMs: 60_000 }
+    )
     applyWorkspaceState(ws, { adoptDefaultProject: loadContent })
     if (!loadContent) return ws
     if (state.projectDir && state.target) {
-      await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
+      await Promise.all([
+        loadDocumentTree(),
+        loadNotes(),
+        loadPdfIfAvailable({ preferCache })
+      ])
     } else if (ws.remoteError) {
       pdfView.clear(`Remote workspace connection error: ${ws.remoteError}`)
     } else {
@@ -1385,7 +1478,8 @@ async function selectProject(projectDir, target) {
     state.target = ws.activeTarget
     state.checkedNoteIds.clear()
     applyWorkspaceState(ws)
-    await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
+    scheduleSaveViewState()
+    await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable({ preferCache: true })])
     if (MODE === 'panel' && state.panelTab === 'tex' && state.target) {
       await openLinkedFile(state.target)
     }
@@ -1456,13 +1550,16 @@ function handleCompileFinished(res) {
   }
 }
 
-async function loadPdfIfAvailable() {
+async function loadPdfIfAvailable({ preferCache = false } = {}) {
   pdfLoadRequested = true
+  pdfLoadPreferCache = preferCache
   if (pdfLoadPromise) return pdfLoadPromise
   pdfLoadPromise = (async () => {
     while (pdfLoadRequested) {
+      const useCache = pdfLoadPreferCache
       pdfLoadRequested = false
-      await loadPdf()
+      pdfLoadPreferCache = false
+      await loadPdf({ preferCache: useCache })
     }
   })()
   try {
@@ -1472,7 +1569,7 @@ async function loadPdfIfAvailable() {
   }
 }
 
-async function loadPdf() {
+async function loadPdf({ preferCache = false } = {}) {
   if (!state.projectDir || !state.target) return
   const projectDir = state.projectDir
   const target = state.target
@@ -1481,7 +1578,8 @@ async function loadPdf() {
   try {
     const meta = await orca.plugin.request('pdf.meta', {
       projectDir,
-      target
+      target,
+      preferCache
     })
     if (!isCurrent()) return
     if (!meta?.exists || meta.totalChunks === 0) {
@@ -1491,8 +1589,9 @@ async function loadPdf() {
     if (meta.hash && meta.hash === state.pdfHash && pdfView.pdfDoc) return
 
     const chunks = new Array(meta.totalChunks)
-    // Sequential when remote (single serialized PTY), parallel batches of 4 when local
-    const batchSize = state.workspace?.isRemote ? 1 : 4
+    // When served from worker RAM cache (chunkSize 512 KiB) or local disk, stream 4 chunks in parallel
+    const servedFromRam = meta.chunkSize >= 524_288
+    const batchSize = state.workspace?.isRemote && !servedFromRam ? 1 : 4
     for (let i = 0; i < meta.totalChunks; i += batchSize) {
       const batch = []
       for (let j = i; j < Math.min(meta.totalChunks, i + batchSize); j++) {
@@ -1504,9 +1603,10 @@ async function loadPdf() {
                 projectDir,
                 target,
                 index: j,
-                chunkSize: meta.chunkSize
+                chunkSize: meta.chunkSize,
+                hash: meta.hash
               },
-              { timeoutMs: 30_000 }
+              { timeoutMs: 45_000 }
             )
             .then((res) => {
               chunks[j] = base64ToUint8Array(res.dataBase64 || '')
@@ -1542,13 +1642,18 @@ async function loadPdf() {
   }
 }
 
-async function loadNotes() {
+async function loadNotes({ force = false } = {}) {
   if (!state.projectDir || !state.target) return
   try {
-    const res = await orca.plugin.request('notes.list', {
-      projectDir: state.projectDir,
-      target: state.target
-    }, { timeoutMs: 120_000 })
+    const res = await orca.plugin.request(
+      'notes.list',
+      {
+        projectDir: state.projectDir,
+        target: state.target,
+        force
+      },
+      { timeoutMs: 120_000 }
+    )
     state.notes = res.notes || []
     state.relMdPath = res.relMdPath || '.texnote/notes.md'
     pdfView.setNotes(state.notes, state.selectedNoteId)
@@ -1559,28 +1664,58 @@ async function loadNotes() {
 }
 
 async function updateNote(id, patch) {
-  const res = await orca.plugin.request('notes.update', {
-    projectDir: state.projectDir,
-    target: state.target,
-    id,
-    ...patch
-  }, { timeoutMs: 120_000 })
-  state.notes = res.notes || []
+  const prevNotes = state.notes
+  state.notes = state.notes.map((n) => (n.id === id ? { ...n, ...patch } : n))
   pdfView.setNotes(state.notes, state.selectedNoteId)
   renderNotesUI()
+  try {
+    const res = await orca.plugin.request(
+      'notes.update',
+      {
+        projectDir: state.projectDir,
+        target: state.target,
+        id,
+        ...patch
+      },
+      { timeoutMs: 120_000 }
+    )
+    state.notes = res.notes || state.notes
+    pdfView.setNotes(state.notes, state.selectedNoteId)
+    renderNotesUI()
+  } catch (err) {
+    state.notes = prevNotes
+    pdfView.setNotes(state.notes, state.selectedNoteId)
+    renderNotesUI()
+    showToast(`Failed to update note: ${err.message || err}`, 3500)
+  }
 }
 
 async function deleteNote(id) {
-  const res = await orca.plugin.request('notes.delete', {
-    projectDir: state.projectDir,
-    target: state.target,
-    id
-  }, { timeoutMs: 120_000 })
+  const prevNotes = state.notes
   state.checkedNoteIds.delete(id)
   if (state.selectedNoteId === id) state.selectedNoteId = null
-  state.notes = res.notes || []
+  state.notes = state.notes.filter((n) => n.id !== id)
   pdfView.setNotes(state.notes, state.selectedNoteId)
   renderNotesUI()
+  try {
+    const res = await orca.plugin.request(
+      'notes.delete',
+      {
+        projectDir: state.projectDir,
+        target: state.target,
+        id
+      },
+      { timeoutMs: 120_000 }
+    )
+    state.notes = res.notes || state.notes
+    pdfView.setNotes(state.notes, state.selectedNoteId)
+    renderNotesUI()
+  } catch (err) {
+    state.notes = prevNotes
+    pdfView.setNotes(state.notes, state.selectedNoteId)
+    renderNotesUI()
+    showToast(`Failed to delete note: ${err.message || err}`, 3500)
+  }
 }
 
 async function refreshAgents() {
@@ -1763,6 +1898,35 @@ async function jumpToSourceLocation(relPath, line) {
 async function boot() {
   buildShell()
 
+  // Restore saved UI layout, zoom, scroll position, and preferences across tab switches
+  let savedView = null
+  try {
+    savedView = await orca.storage.get(`ui-view:${MODE}`)
+  } catch {
+    savedView = null
+  }
+  if (savedView && typeof savedView === 'object') {
+    if (typeof savedView.showTreeSidebar === 'boolean') state.showTreeSidebar = savedView.showTreeSidebar
+    if (typeof savedView.showNotesDrawer === 'boolean') state.showNotesDrawer = savedView.showNotesDrawer
+    if (typeof savedView.selectedTerminalId === 'string') state.selectedTerminalId = savedView.selectedTerminalId
+    if (typeof savedView.engine === 'string') state.engine = savedView.engine
+    if (savedView.sendMode === 'insert' || savedView.sendMode === 'submit') state.sendMode = savedView.sendMode
+    if (savedView.promptStyle === 'inline' || savedView.promptStyle === 'pointer') state.promptStyle = savedView.promptStyle
+    if (typeof savedView.fitWidth === 'boolean') pdfView.fitWidth = savedView.fitWidth
+    if (typeof savedView.zoom === 'number' && savedView.zoom >= 0.45 && savedView.zoom <= 3.0) {
+      pdfView.scale = savedView.zoom
+    }
+    if (MODE === 'panel' && savedView.panelTab) {
+      state.panelTab = savedView.panelTab
+      if (refs.panelTabs) {
+        refs.panelTabs.querySelectorAll('.panel-tab').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.tab === state.panelTab)
+        })
+      }
+    }
+    applyLayoutVisibility()
+  }
+
   orca.plugin.on('workspace.updated', (ws) => {
     applyWorkspaceState(ws)
   })
@@ -1785,7 +1949,7 @@ async function boot() {
   })
   orca.plugin.on('pdf.updated', (ev) => {
     if (ev.projectDir === state.projectDir && ev.target === state.target) {
-      void loadPdfIfAvailable()
+      void loadPdfIfAvailable({ preferCache: false })
     }
   })
   orca.plugin.on('notes.changed', (ev) => {
@@ -1808,8 +1972,7 @@ async function boot() {
       }
     })
 
-    // Fetch workspace list & projects first WITHOUT adopting an unrelated project (e.g. FINECap)
-    const ws = await loadInitialState({ loadContent: false })
+    // Single fast matchDocument call (hits worker RAM docMatchCache in <1ms on tab switch!)
     let matched = false
     let matchDiag = ''
     try {
@@ -1823,12 +1986,28 @@ async function boot() {
         if (match.state) {
           applyWorkspaceState(match.state, { adoptDefaultProject: false })
         }
+        // Preserve user's saved engine/mode choices over settings defaults
+        if (savedView?.engine) state.engine = savedView.engine
+        if (savedView?.sendMode) state.sendMode = savedView.sendMode
+        if (savedView?.promptStyle) state.promptStyle = savedView.promptStyle
         state.projectDir = match.projectDir
         state.target = match.target
         state.tabRelFile = match.relFile
         state.activeRelFile = match.relFile
+        if (
+          savedView &&
+          savedView.projectDir === state.projectDir &&
+          savedView.target === state.target &&
+          typeof savedView.scrollRatio === 'number'
+        ) {
+          pdfView.setPendingScrollRatio(savedView.scrollRatio)
+        }
         renderWorkspaceSelectors()
-        await Promise.all([loadDocumentTree(), loadNotes(), loadPdfIfAvailable()])
+        await Promise.all([
+          loadDocumentTree(),
+          loadNotes(),
+          loadPdfIfAvailable({ preferCache: true })
+        ])
       } else if (match?.diagnostics) {
         matchDiag = match.diagnostics
       }
@@ -1838,6 +2017,7 @@ async function boot() {
     }
 
     if (!matched) {
+      const ws = await loadInitialState({ loadContent: false, preferCache: true })
       state.projectDir = null
       state.target = null
       state.tabRelFile = null
@@ -1847,7 +2027,7 @@ async function boot() {
       renderTreeUI()
       const diagText =
         matchDiag ||
-        `v0.2.10 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
+        `v0.3.0 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
       refs.logPre.textContent = diagText
       refs.pdfScroll.innerHTML = ''
       const box = document.createElement('div')
@@ -1856,7 +2036,7 @@ async function boot() {
       box.style.textAlign = 'left'
       box.style.maxWidth = '560px'
       box.innerHTML = `
-        <strong style="color:var(--ts-fg);">TeX Studio v0.2.10 — Could not auto-match this .tex file</strong>
+        <strong style="color:var(--ts-fg);">TeX Studio v0.3.0 — Could not auto-match this .tex file</strong>
         <div style="font-size:11.5px;">Select the Workspace and Project in the top bar, or copy these diagnostics:</div>
         <pre id="unmatched-diag" style="font-family:var(--ts-font-mono);font-size:10.5px;background:var(--ts-card);border:1px solid var(--ts-border);border-radius:6px;padding:8px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;"></pre>
         <div><button id="btn-copy-diag" class="ts-btn sm primary">Copy Diagnostics</button></div>
@@ -1869,7 +2049,10 @@ async function boot() {
       showToast('Could not auto-match this .tex file — see diagnostics in PDF pane.', 4500)
     }
   } else {
-    await loadInitialState({ loadContent: true })
+    if (savedView && typeof savedView.scrollRatio === 'number') {
+      pdfView.setPendingScrollRatio(savedView.scrollRatio)
+    }
+    await loadInitialState({ loadContent: true, preferCache: true })
   }
 }
 

@@ -1041,3 +1041,178 @@ test('REMOTE_HELPER_PY gzip-compresses large notes into a single notesChunk tran
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('REMOTE_HELPER_PY atomic notesAdd/notesUpdate/notesDelete/notesAppendSent sync json and md without full round-trip', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-notes-atomic-'))
+  try {
+    const helperPath = path.join(tmpDir, 'helper.py')
+    await fs.writeFile(helperPath, REMOTE_HELPER_PY, 'utf8')
+    const runOp = (req: Record<string, unknown>) => {
+      const b64In = Buffer.from(JSON.stringify(req), 'utf8').toString('base64')
+      const res = spawnSync('python3', [helperPath, 'at1'], { input: b64In, encoding: 'utf8' })
+      assert.equal(res.status, 0, res.stderr)
+      const m = res.stdout.match(/<<<TS_B_at1>>>([\s\S]*?)<<<TS_E_at1>>>/)
+      assert.ok(m)
+      const parsed = JSON.parse(Buffer.from(m[1].replace(/\s+/g, ''), 'base64').toString('utf8'))
+      assert.equal(parsed.ok, true, parsed.error)
+      return parsed.result
+    }
+
+    const note = {
+      id: 'memo-fast-1',
+      page: 2,
+      quote: 'High-Score Ambiguity',
+      rects: [{ x: 0.1, y: 0.2, w: 0.3, h: 0.02 }],
+      comment: 'Initial comment',
+      color: 'yellow',
+      source: { path: 'sec_ko/1_intro.tex', line: 12 },
+      status: 'open'
+    }
+    const added = runOp({ op: 'notesAdd', projectDir: tmpDir, target: 'main_ko.tex', note })
+    assert.equal(added.count, 1)
+    assert.equal(added.relMdPath, '.texnote/notes-main_ko.md')
+
+    const updated = runOp({
+      op: 'notesUpdate',
+      projectDir: tmpDir,
+      target: 'main_ko.tex',
+      id: 'memo-fast-1',
+      patch: { comment: 'Updated comment', status: 'resolved' }
+    })
+    assert.equal(updated.note.status, 'resolved')
+
+    runOp({
+      op: 'notesAppendSent',
+      projectDir: tmpDir,
+      target: 'main_ko.tex',
+      noteIds: ['memo-fast-1'],
+      record: { agent: 'codex', terminalId: 'term_1', title: 'Codex', at: '2026-12-11T10:00:00Z', mode: 'insert' }
+    })
+
+    const jsonAfter = JSON.parse(
+      await fs.readFile(path.join(tmpDir, '.texnote', 'notes-main_ko.json'), 'utf8')
+    )
+    assert.equal(jsonAfter.length, 1)
+    assert.equal(jsonAfter[0].comment, 'Updated comment')
+    assert.equal(jsonAfter[0].sentTo.length, 1)
+
+    const mdAfter = await fs.readFile(path.join(tmpDir, '.texnote', 'notes-main_ko.md'), 'utf8')
+    assert.ok(mdAfter.includes('# PDF memos on main_ko.pdf'))
+    assert.ok(mdAfter.includes('Source: sec_ko/1_intro.tex:12'))
+    assert.ok(mdAfter.includes('Updated comment'))
+
+    const delRes = runOp({ op: 'notesDelete', projectDir: tmpDir, target: 'main_ko.tex', id: 'memo-fast-1' })
+    assert.equal(delRes.count, 0)
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('worker RAM cache serves repeat matchDocument, notes, and PDF chunks with zero remote terminal calls', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-ramcache-'))
+  const projDir = path.join(tmpDir, 'paper')
+  const bashProcs: Array<ReturnType<typeof spawn>> = []
+  try {
+    await fs.mkdir(projDir, { recursive: true })
+    const texSrc = '\\documentclass{article}\n\\begin{document}\nCache speed test.\n\\end{document}\n'
+    await fs.writeFile(path.join(projDir, 'main.tex'), texSrc, 'utf8')
+
+    let termBuf = ''
+    let sendCount = 0
+    const host = mockHost({
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-cache-1',
+          branch: 'main',
+          displayName: 'paper',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-cache-1',
+              kind: 'folder',
+              name: 'paper',
+              path: tmpDir,
+              branch: 'main',
+              hostId: 'runtime:linux-server'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'terminal.list': { terminals: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'terminal.create': () => {
+          const p = spawn('bash', [], { cwd: tmpDir, stdio: ['pipe', 'pipe', 'pipe'] })
+          p.stdout?.on('data', (d: Buffer) => { termBuf += d.toString('utf8') })
+          p.stderr?.on('data', (d: Buffer) => { termBuf += d.toString('utf8') })
+          bashProcs.push(p)
+          return { terminalId: `term-cache-${bashProcs.length}` }
+        },
+        'terminal.sendText': (params: unknown) => {
+          sendCount++
+          const p = params as { text: string; enter?: boolean }
+          const input = p.text + (p.enter ? '\n' : '')
+          termBuf += input
+          bashProcs[bashProcs.length - 1]?.stdin?.write(input)
+          return { accepted: true }
+        },
+        'terminal.read': (params: unknown) => {
+          const p = params as { maxLines?: number }
+          const lines = termBuf.split('\n')
+          return { lines: lines.slice(-(p.maxLines || 2000)), truncated: false }
+        },
+        'terminal.close': () => {
+          for (const p of bashProcs) {
+            try { p.stdin?.end(); p.kill('SIGKILL') } catch {}
+          }
+          return { closed: true }
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    try {
+      const m1 = (await worker.request('tex.matchDocument', { text: texSrc })) as { matched: boolean }
+      assert.equal(m1.matched, true)
+      await worker.request('tex.compile', { projectDir: projDir, target: 'main.tex', engine: 'pdflatex' })
+      const meta1 = (await worker.request('pdf.meta', { projectDir: projDir, target: 'main.tex' })) as {
+        exists: boolean; hash: string; totalChunks: number; chunkSize: number
+      }
+      assert.equal(meta1.exists, true)
+      for (let i = 0; i < meta1.totalChunks; i++) {
+        await worker.request('pdf.chunk', { projectDir: projDir, target: 'main.tex', index: i, chunkSize: meta1.chunkSize, hash: meta1.hash })
+      }
+      await worker.request('notes.list', { projectDir: projDir, target: 'main.tex' })
+      await worker.request('tex.tree', { projectDir: projDir, target: 'main.tex' })
+
+      // Simulate switching away from Orca tab and coming back!
+      const sendsBeforeTabReturn = sendCount
+      const m2 = (await worker.request('tex.matchDocument', { text: texSrc })) as { matched: boolean }
+      assert.equal(m2.matched, true)
+      const meta2 = (await worker.request('pdf.meta', { projectDir: projDir, target: 'main.tex', preferCache: true })) as {
+        exists: boolean; hash: string; totalChunks: number; chunkSize: number
+      }
+      assert.equal(meta2.exists, true)
+      assert.equal(meta2.hash, meta1.hash)
+      const chunk2 = (await worker.request('pdf.chunk', { projectDir: projDir, target: 'main.tex', index: 0, chunkSize: meta2.chunkSize, hash: meta2.hash })) as {
+        dataBase64: string
+      }
+      assert.equal(Buffer.from(chunk2.dataBase64, 'base64').subarray(0, 4).toString('ascii'), '%PDF')
+      await worker.request('notes.list', { projectDir: projDir, target: 'main.tex' })
+      await worker.request('tex.tree', { projectDir: projDir, target: 'main.tex' })
+
+      // ZERO remote terminal commands executed on tab return!
+      assert.equal(sendCount, sendsBeforeTabReturn)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    for (const p of bashProcs) {
+      try { p.stdin?.end(); if (!p.killed) p.kill('SIGKILL') } catch {}
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
