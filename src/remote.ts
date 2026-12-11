@@ -4,8 +4,9 @@ import * as fs from 'node:fs'
 import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { LiveAgentSession } from './protocol'
 
-export const REMOTE_PDF_CHUNK_SIZE = 49_152 // 48 KiB raw -> ~64 KiB b64 -> 1024 lines of 64 chars
+export const REMOTE_PDF_CHUNK_SIZE = 131_072 // 128 KiB raw -> read smoothly via cursor-based terminal.read streaming
 
 // Self-contained Python 3 helper executed on the remote workspace host (e.g., Linux server)
 export const REMOTE_HELPER_PY = String.raw`#!/usr/bin/env python3
@@ -570,7 +571,7 @@ def op_pdf_chunk(req):
     project_dir = req["projectDir"]
     target = req["target"]
     idx = max(0, int(req.get("index", 0)))
-    chunk_size = max(8192, min(49152, int(req.get("chunkSize", 49152))))
+    chunk_size = max(8192, min(262144, int(req.get("chunkSize", 131072))))
     pdf_p = Path(work_dir) / (target_stem(target) + ".pdf")
     if not pdf_p.is_file():
         pdf_p = Path(project_dir) / (target_stem(target) + ".pdf")
@@ -636,13 +637,14 @@ def op_notes_read(req):
 
 def op_notes_chunk(req):
     result = op_notes_read(req)
-    data = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    digest = hashlib.sha256(data).hexdigest()
+    raw = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
     if req.get("digest") and req["digest"] != digest:
         raise ValueError("Notes changed while reading; please retry")
+    payload = gzip.compress(raw)
     offset = int(req.get("offset", 0))
-    chunk = data[offset:offset + 24576]
-    return {"data": base64.b64encode(chunk).decode("ascii"), "digest": digest, "total": len(data)}
+    chunk = payload[offset:offset + 98304]
+    return {"data": base64.b64encode(chunk).decode("ascii"), "digest": digest, "total": len(payload), "gzip": True}
 
 def op_notes_write(req):
     pdir = Path(req["projectDir"])
@@ -785,6 +787,7 @@ export class RemoteWorkspaceBridge {
   private readonly helperPath = '/tmp/orca-tex-studio-helper-' + crypto.randomBytes(12).toString('hex') + '.py'
   private readonly helperB64Path = this.helperPath + '.gz.b64'
   private terminalByWorkspace = new Map<string, string>()
+  private envByWorkspace = new Map<string, string>()
   private queue: Promise<unknown> = Promise.resolve()
   private cliTerminals = new Map<string, string>()
   private readonly runCli: CliRunner
@@ -792,6 +795,119 @@ export class RemoteWorkspaceBridge {
   constructor(orca: OrcaWorkerApi, runCli: CliRunner = runOrcaCli) {
     this.orca = orca
     this.runCli = runCli
+  }
+
+  async resolveEnvironment(workspaceId: string): Promise<string> {
+    const cached = this.envByWorkspace.get(workspaceId)
+    if (cached) return cached
+    const env = await findRemoteEnvironment(workspaceId, this.runCli)
+    this.envByWorkspace.set(workspaceId, env)
+    return env
+  }
+
+  async listRemoteAgentsAndTerminals(workspaceId: string): Promise<LiveAgentSession[]> {
+    const environment = await this.resolveEnvironment(workspaceId)
+    const [termRes, agentRes] = await Promise.all([
+      this.runCli(['terminal', 'list', '--environment', environment, '--worktree', 'id:' + workspaceId]),
+      this.runCli(['agent', 'list', '--environment', environment, '--worktree', 'id:' + workspaceId]).catch(
+        (): CliResult => ({ ok: false })
+      )
+    ])
+
+    const terminals = Array.isArray(termRes.result?.terminals) ? termRes.result.terminals : []
+    const agents = agentRes.ok && Array.isArray(agentRes.result?.agents) ? agentRes.result.agents : []
+
+    const agentByPane = new Map<string, any>()
+    for (const a of agents) {
+      if (a?.paneKey) agentByPane.set(String(a.paneKey), a)
+    }
+
+    const sessions: LiveAgentSession[] = []
+    for (const t of terminals) {
+      const handle = t?.handle
+      if (!handle || t.connected === false || t.writable === false) continue
+      if (t.title === 'TeX Studio Remote Helper') continue
+      const paneKey = t.tabId && t.leafId ? `${t.tabId}:${t.leafId}` : ''
+      const ag = paneKey ? agentByPane.get(paneKey) : undefined
+      const agentKind = (ag?.agent || t.agentIdentity || null) as string | null
+      const isAgent = Boolean(ag || t.agentIdentity)
+      const rawState = ag?.state
+      const state: LiveAgentSession['state'] =
+        rawState === 'working' || rawState === 'blocked' || rawState === 'waiting' || rawState === 'done'
+          ? rawState
+          : isAgent
+            ? 'waiting'
+            : 'terminal'
+      sessions.push({
+        terminalId: String(handle),
+        title: String(ag?.title || t.title || agentKind || `Terminal ${String(handle).slice(0, 8)}`),
+        agent: agentKind,
+        state,
+        stateStartedAt: Number(ag?.updatedAt || t.lastOutputAt || 0),
+        sessionId: ag?.orcaSessionId ? String(ag.orcaSessionId) : null,
+        isAgent
+      })
+    }
+
+    // Put recognized AI agents (codex, antigravity, claude, ...) ahead of plain shells
+    sessions.sort((a, b) => Number(b.isAgent) - Number(a.isAgent))
+    return sessions
+  }
+
+  async sendToRemoteTerminal(
+    workspaceId: string,
+    terminalId: string,
+    text: string,
+    enter: boolean
+  ): Promise<{ accepted: boolean }> {
+    const environment = await this.resolveEnvironment(workspaceId)
+    const args = [
+      'terminal',
+      'send',
+      '--environment',
+      environment,
+      '--terminal',
+      terminalId,
+      '--text',
+      text
+    ]
+    if (enter) args.push('--enter')
+    const res = await this.runCli(args)
+    if (!res.ok) {
+      throw new Error(res.error?.message || `Failed to send text to remote terminal ${terminalId}`)
+    }
+    return { accepted: true }
+  }
+
+  async launchRemoteAgent(
+    workspaceId: string,
+    agent: string,
+    prompt: string
+  ): Promise<{ terminalId: string }> {
+    const environment = await this.resolveEnvironment(workspaceId)
+    const res = await this.runCli([
+      'agent',
+      'launch',
+      '--environment',
+      environment,
+      '--worktree',
+      'id:' + workspaceId,
+      '--agent',
+      agent,
+      '--prompt',
+      prompt,
+      '--surface',
+      'terminal'
+    ])
+    if (!res.ok) {
+      throw new Error(res.error?.message || `Failed to launch remote agent ${agent}`)
+    }
+    const handle =
+      res.result?.terminal?.handle ||
+      res.result?.terminalId ||
+      res.result?.orcaSessionId ||
+      ''
+    return { terminalId: String(handle) }
   }
 
   private async terminalCall(method: 'terminal.read' | 'terminal.sendText' | 'terminal.close', params: any): Promise<any> {
@@ -842,7 +958,7 @@ export class RemoteWorkspaceBridge {
       terminalId = created.terminalId
     } catch (error) {
       if (!String(error).includes('no workspace has this id')) throw error
-      const environment = await findRemoteEnvironment(workspaceId, this.runCli)
+      const environment = await this.resolveEnvironment(workspaceId)
       const created = await this.runCli(['terminal', 'create', '--environment', environment,
         '--worktree', 'id:' + workspaceId, '--title', 'TeX Studio Remote Helper'])
       if (!created.ok || !created.result?.terminal?.handle) {

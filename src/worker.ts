@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
+import * as zlib from 'node:zlib'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   compileTexTarget,
@@ -39,7 +40,7 @@ import {
 } from './texnote'
 import { buildTexDocumentTree } from './tree'
 
-const PLUGIN_VERSION = '0.2.8'
+const PLUGIN_VERSION = '0.2.10'
 const LOCAL_PDF_CHUNK_SIZE = 524_288 // 512 KiB -> ~699 KB base64 JSON, safely under 1 MiB RPC cap
 
 type ActiveSelection = {
@@ -184,7 +185,54 @@ async function listLiveAgentsAndTerminals(
     // ignore
   }
 
+  if (sessions.length === 0 && workspaceId && isRemoteReady()) {
+    try {
+      const remoteSessions = await remoteBridge!.listRemoteAgentsAndTerminals(workspaceId)
+      for (const rs of remoteSessions) {
+        if (!seenTerminalIds.has(rs.terminalId)) {
+          seenTerminalIds.add(rs.terminalId)
+          sessions.push(rs)
+        }
+      }
+    } catch (err) {
+      orca.log(`remote agent list failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   return sessions
+}
+
+async function sendTextAny(
+  orca: OrcaWorkerApi,
+  workspaceId: string | null,
+  terminalId: string,
+  text: string,
+  enter: boolean
+): Promise<{ accepted: boolean }> {
+  if (workspaceId && isRemoteReady()) {
+    try {
+      return await orca.host.call('terminal.sendText', { terminalId, text, enter })
+    } catch {
+      return await remoteBridge!.sendToRemoteTerminal(workspaceId, terminalId, text, enter)
+    }
+  }
+  return await orca.host.call('terminal.sendText', { terminalId, text, enter })
+}
+
+async function launchAgentAny(
+  orca: OrcaWorkerApi,
+  workspaceId: string,
+  agent: string,
+  prompt: string
+): Promise<{ terminalId: string }> {
+  if (isRemoteReady()) {
+    try {
+      return await orca.host.call('agent.launch', { workspaceId, agent, prompt })
+    } catch {
+      return await remoteBridge!.launchRemoteAgent(workspaceId, agent, prompt)
+    }
+  }
+  return await orca.host.call('agent.launch', { workspaceId, agent, prompt })
 }
 
 async function readNotesAny(projectDir: string, target: string): Promise<{
@@ -197,18 +245,25 @@ async function readNotesAny(projectDir: string, target: string): Promise<{
     let offset = 0
     let digest: string | undefined
     let total = 0
+    let isGzip = false
     do {
-      const part = await remoteBridge!.call<{ data: string; digest: string; total: number }>(
-        activeWorkspaceId!, 'notesChunk', { projectDir, target, offset, digest }
-      )
+      const part = await remoteBridge!.call<{
+        data: string
+        digest: string
+        total: number
+        gzip?: boolean
+      }>(activeWorkspaceId!, 'notesChunk', { projectDir, target, offset, digest })
       const chunk = Buffer.from(part.data, 'base64')
       if (!chunk.length && offset < part.total) throw new Error('Incomplete remote notes response')
       chunks.push(chunk)
       offset += chunk.length
       digest = part.digest
       total = part.total
+      if (part.gzip) isGzip = true
     } while (offset < total)
-    const res = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+    const rawBuf = Buffer.concat(chunks)
+    const jsonBuf = isGzip ? zlib.gunzipSync(rawBuf) : rawBuf
+    const res = JSON.parse(jsonBuf.toString('utf8')) as {
       notes: TexNote[]; relMdPath: string; mdPath: string
     }
     return {
@@ -1430,11 +1485,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       instruction: req.instruction
     })
 
-    const sendRes = await orca.host.call('terminal.sendText', {
-      terminalId: req.terminalId,
-      text: prompt,
-      enter: mode === 'submit'
-    })
+    const sendRes = await sendTextAny(
+      orca,
+      activeWorkspaceId,
+      req.terminalId,
+      prompt,
+      mode === 'submit'
+    )
 
     if (req.focusTerminal !== false) {
       try {
@@ -1523,11 +1580,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       instruction: req.instruction
     })
 
-    const launched = await orca.host.call('agent.launch', {
-      workspaceId: activeWorkspaceId,
-      agent: req.agent,
-      prompt
-    })
+    const launched = await launchAgentAny(orca, activeWorkspaceId, req.agent, prompt)
 
     const sentIdSet = new Set(selectedNotes.map((n) => n.id))
     const now = new Date().toISOString()
@@ -1597,11 +1650,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       selectedNotes: openNotes,
       style: settings.defaultPromptStyle
     })
-    await orca.host.call('terminal.sendText', {
-      terminalId: preferred.terminalId,
-      text: prompt,
-      enter: settings.defaultSendMode === 'submit'
-    })
+    await sendTextAny(
+      orca,
+      activeWorkspaceId,
+      preferred.terminalId,
+      prompt,
+      settings.defaultSendMode === 'submit'
+    )
     try {
       await orca.host.call('terminal.focus', { terminalId: preferred.terminalId })
     } catch {

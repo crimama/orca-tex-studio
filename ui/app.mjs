@@ -941,7 +941,7 @@ async function saveLinkedFile(content, compile) {
         target: state.target,
         engine: state.engine
       },
-      { timeoutMs: 180_000 }
+      { timeoutMs: 120_000 }
     )
     state.linkedDirty = false
     updateEditorHeader()
@@ -1315,7 +1315,7 @@ async function commitSelectionNote({ sendToAi, highlightOnly }) {
       kind: sel.kind || 'text',
       source,
       pdfHash: state.pdfHash
-    }, { timeoutMs: 300_000 })
+    }, { timeoutMs: 120_000 })
     if (state.pendingSelection === sel) closeSelectionPopover()
     state.notes = res.notes || []
     state.relMdPath = res.relMdPath || state.relMdPath
@@ -1428,7 +1428,7 @@ async function triggerCompile({ shadow = false, overlayText = null } = {}) {
         engine: state.engine,
         overlay
       },
-      { timeoutMs: 180_000 }
+      { timeoutMs: 120_000 }
     )
     handleCompileFinished(res)
     if (res.hasPdf) {
@@ -1548,7 +1548,7 @@ async function loadNotes() {
     const res = await orca.plugin.request('notes.list', {
       projectDir: state.projectDir,
       target: state.target
-    }, { timeoutMs: 300_000 })
+    }, { timeoutMs: 120_000 })
     state.notes = res.notes || []
     state.relMdPath = res.relMdPath || '.texnote/notes.md'
     pdfView.setNotes(state.notes, state.selectedNoteId)
@@ -1564,7 +1564,7 @@ async function updateNote(id, patch) {
     target: state.target,
     id,
     ...patch
-  }, { timeoutMs: 300_000 })
+  }, { timeoutMs: 120_000 })
   state.notes = res.notes || []
   pdfView.setNotes(state.notes, state.selectedNoteId)
   renderNotesUI()
@@ -1575,7 +1575,7 @@ async function deleteNote(id) {
     projectDir: state.projectDir,
     target: state.target,
     id
-  }, { timeoutMs: 300_000 })
+  }, { timeoutMs: 120_000 })
   state.checkedNoteIds.delete(id)
   if (state.selectedNoteId === id) state.selectedNoteId = null
   state.notes = res.notes || []
@@ -1585,7 +1585,7 @@ async function deleteNote(id) {
 
 async function refreshAgents() {
   try {
-    const res = await orca.plugin.request('agents.refresh', {})
+    const res = await orca.plugin.request('agents.refresh', {}, { timeoutMs: 30_000 })
     state.agents = res.agents || []
     renderAgentsUI()
     renderNotesUI()
@@ -1622,7 +1622,7 @@ async function sendNotesToAi(noteIds) {
       mode: state.sendMode,
       style: state.promptStyle,
       focusTerminal: true
-    })
+    }, { timeoutMs: 60_000 })
     if (res.sent) {
       state.notes = res.notes || state.notes
       state.checkedNoteIds.clear()
@@ -1675,7 +1675,7 @@ async function launchNewAgentWithNotes(agent) {
       noteIds: ids,
       agent,
       style: state.promptStyle
-    })
+    }, { timeoutMs: 60_000 })
     if (res.launched) {
       state.notes = res.notes || state.notes
       state.checkedNoteIds.clear()
@@ -1847,7 +1847,7 @@ async function boot() {
       renderTreeUI()
       const diagText =
         matchDiag ||
-        `v0.2.8 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
+        `v0.2.10 | workspace=${ws?.workspaceName || '(none)'} host=${ws?.hostId || 'local'} path=${ws?.workspacePath || ''} err=${ws?.remoteError || 'none'}`
       refs.logPre.textContent = diagText
       refs.pdfScroll.innerHTML = ''
       const box = document.createElement('div')
@@ -1856,7 +1856,7 @@ async function boot() {
       box.style.textAlign = 'left'
       box.style.maxWidth = '560px'
       box.innerHTML = `
-        <strong style="color:var(--ts-fg);">TeX Studio v0.2.8 — Could not auto-match this .tex file</strong>
+        <strong style="color:var(--ts-fg);">TeX Studio v0.2.10 — Could not auto-match this .tex file</strong>
         <div style="font-size:11.5px;">Select the Workspace and Project in the top bar, or copy these diagnostics:</div>
         <pre id="unmatched-diag" style="font-family:var(--ts-font-mono);font-size:10.5px;background:var(--ts-card);border:1px solid var(--ts-border);border-radius:6px;padding:8px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;"></pre>
         <div><button id="btn-copy-diag" class="ts-btn sm primary">Copy Diagnostics</button></div>

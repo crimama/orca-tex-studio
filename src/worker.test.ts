@@ -78,15 +78,19 @@ test('remote bridge uses paired CLI when host cannot resolve workspace', async (
     let offset = 0
     let digest: string | undefined
     let total = 0
+    let isGzip = false
     do {
-      const part = await bridge.call<{ data: string; digest: string; total: number }>(workspaceId, 'notesChunk', { projectDir: tmpDir, target: 'main.tex', offset, digest })
+      const part = await bridge.call<{ data: string; digest: string; total: number; gzip?: boolean }>(workspaceId, 'notesChunk', { projectDir: tmpDir, target: 'main.tex', offset, digest })
       const chunk = Buffer.from(part.data, 'base64')
       chunks.push(chunk)
       offset += chunk.length
       digest = part.digest
       total = part.total
+      if (part.gzip) isGzip = true
     } while (offset < total)
-    assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()).notes, notes)
+    const rawBuf = Buffer.concat(chunks)
+    const decodedBuf = isGzip ? (await import('node:zlib')).gunzipSync(rawBuf) : rawBuf
+    assert.deepEqual(JSON.parse(decodedBuf.toString()).notes, notes)
     await bridge.call(workspaceId, 'notesWrite', { projectDir: tmpDir, target: 'main.tex', jsonContent: JSON.stringify(notes), mdContent: 'saved' })
     assert.deepEqual(JSON.parse(await fs.readFile(path.join(tmpDir, '.texnote', 'notes.json'), 'utf8')), notes)
     await fs.writeFile(path.join(tmpDir, '.texnote', 'notes.json'), '{broken')
@@ -870,6 +874,170 @@ test('synthesizes paired remote workspace from readContext when workspace.list o
         // ignore
       }
     }
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('RemoteWorkspaceBridge lists paired remote agents/terminals, sends text, and launches agents via --environment', async () => {
+  const { RemoteWorkspaceBridge } = await import('./remote')
+  const wsId = '4301fbbf::/home/hun/Volume/RESEARCH/FSAD-TTA'
+  const cliCalls: string[][] = []
+  const fakeCli = async (args: string[]) => {
+    cliCalls.push(args)
+    if (args[0] === 'environment' && args[1] === 'list') {
+      return { ok: true, result: { environments: [{ id: 'env-linux', runtimeId: 'rt-1', name: 'Linux' }] } }
+    }
+    if (args[0] === 'worktree' && args[1] === 'show') {
+      return { ok: true, result: { worktree: { id: wsId } } }
+    }
+    if (args[0] === 'terminal' && args[1] === 'list') {
+      return {
+        ok: true,
+        result: {
+          terminals: [
+            {
+              handle: 'term_shell',
+              tabId: 'tab0',
+              leafId: 'leaf0',
+              title: 'bash',
+              connected: true,
+              writable: true,
+              lastOutputAt: 100
+            },
+            {
+              handle: 'term_helper',
+              tabId: 'tabH',
+              leafId: 'leafH',
+              title: 'TeX Studio Remote Helper',
+              connected: true,
+              writable: true
+            },
+            {
+              handle: 'term_codex',
+              tabId: 'tab1',
+              leafId: 'leaf1',
+              title: 'TASE-2027 국문 버전 작성',
+              agentIdentity: 'codex',
+              connected: true,
+              writable: true,
+              lastOutputAt: 200
+            },
+            {
+              handle: 'term_agy',
+              tabId: 'tab2',
+              leafId: 'leaf2',
+              title: null,
+              agentIdentity: 'antigravity',
+              connected: true,
+              writable: true,
+              lastOutputAt: 300
+            }
+          ]
+        }
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'list') {
+      return {
+        ok: true,
+        result: {
+          agents: [
+            {
+              orcaSessionId: 'sess-codex',
+              agent: 'codex',
+              state: 'waiting',
+              paneKey: 'tab1:leaf1',
+              title: 'TASE-2027 국문 버전 작성',
+              updatedAt: 250
+            },
+            {
+              orcaSessionId: 'sess-agy',
+              agent: 'antigravity',
+              state: 'working',
+              paneKey: 'tab2:leaf2',
+              title: null,
+              updatedAt: 350
+            }
+          ]
+        }
+      }
+    }
+    if (args[0] === 'terminal' && args[1] === 'send') {
+      return { ok: true, result: { accepted: true } }
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      return { ok: true, result: { terminal: { handle: 'term_launched' } } }
+    }
+    return { ok: false, error: { message: 'unexpected command: ' + args.join(' ') } }
+  }
+
+  const fakeOrca = { host: { call: async () => { throw new Error('unused') } } } as any
+  const bridge = new RemoteWorkspaceBridge(fakeOrca, fakeCli)
+
+  const sessions = await bridge.listRemoteAgentsAndTerminals(wsId)
+  assert.equal(sessions.length, 3)
+  assert.equal(sessions[0].isAgent, true)
+  assert.equal(sessions[1].isAgent, true)
+  assert.equal(sessions[2].isAgent, false)
+  const codex = sessions.find((s) => s.terminalId === 'term_codex')
+  assert.equal(codex?.agent, 'codex')
+  assert.equal(codex?.state, 'waiting')
+  const agy = sessions.find((s) => s.terminalId === 'term_agy')
+  assert.equal(agy?.agent, 'antigravity')
+  assert.equal(agy?.state, 'working')
+
+  const sendRes = await bridge.sendToRemoteTerminal(wsId, 'term_codex', 'Review Memo 1', true)
+  assert.equal(sendRes.accepted, true)
+  const sendCall = cliCalls.find((c) => c[0] === 'terminal' && c[1] === 'send')
+  assert.ok(sendCall?.includes('--environment'))
+  assert.ok(sendCall?.includes('env-linux'))
+  assert.ok(sendCall?.includes('--enter'))
+
+  const launchRes = await bridge.launchRemoteAgent(wsId, 'codex', 'Fix section 1')
+  assert.equal(launchRes.terminalId, 'term_launched')
+  const launchCall = cliCalls.find((c) => c[0] === 'agent' && c[1] === 'launch')
+  assert.ok(launchCall?.includes('--surface'))
+  assert.ok(launchCall?.includes('terminal'))
+})
+
+test('REMOTE_HELPER_PY gzip-compresses large notes into a single notesChunk transfer', async () => {
+  const zlib = await import('node:zlib')
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tex-studio-notes-gz-'))
+  try {
+    const helperPath = path.join(tmpDir, 'helper.py')
+    await fs.writeFile(helperPath, REMOTE_HELPER_PY, 'utf8')
+    await fs.mkdir(path.join(tmpDir, '.texnote'), { recursive: true })
+    const manyNotes = Array.from({ length: 120 }, (_, i) => ({
+      id: `memo-${i}`,
+      page: (i % 10) + 1,
+      quote: `Highlighted passage ${i} about Few-Shot Industrial Anomaly Localization and High-Score Ambiguity.`,
+      rects: [{ x: 0.1, y: 0.2, w: 0.5, h: 0.02 }],
+      comment: `Please clarify experimental comparison and table caption for item ${i}.`,
+      source: { path: 'sec_ko/3_method.tex', line: i + 1 },
+      status: i % 2 === 0 ? 'open' : 'resolved'
+    }))
+    await fs.writeFile(
+      path.join(tmpDir, '.texnote', 'notes.json'),
+      JSON.stringify(manyNotes, null, 2),
+      'utf8'
+    )
+
+    const b64In = Buffer.from(
+      JSON.stringify({ op: 'notesChunk', projectDir: tmpDir, target: 'main.tex', offset: 0 }),
+      'utf8'
+    ).toString('base64')
+    const res = spawnSync('python3', [helperPath, 'gz1'], { input: b64In, encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    const m = res.stdout.match(/<<<TS_B_gz1>>>([\s\S]*?)<<<TS_E_gz1>>>/)
+    assert.ok(m)
+    const parsed = JSON.parse(Buffer.from(m[1].replace(/\s+/g, ''), 'base64').toString('utf8'))
+    assert.equal(parsed.ok, true, parsed.error)
+    assert.equal(parsed.result.gzip, true)
+    const chunkBuf = Buffer.from(parsed.result.data, 'base64')
+    assert.equal(chunkBuf.length, parsed.result.total)
+    const decoded = JSON.parse(zlib.gunzipSync(chunkBuf).toString('utf8'))
+    assert.equal(decoded.notes.length, 120)
+    assert.equal(decoded.notes[119].id, 'memo-119')
+  } finally {
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })
