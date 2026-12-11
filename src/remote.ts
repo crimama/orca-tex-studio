@@ -7,9 +7,6 @@ import type { OrcaWorkerApi } from 'orca/worker'
 
 export const REMOTE_PDF_CHUNK_SIZE = 49_152 // 48 KiB raw -> ~64 KiB b64 -> 1024 lines of 64 chars
 
-const HELPER_PATH = '/tmp/orca-tex-studio-helper-v3.py'
-const HELPER_B64_PATH = '/tmp/orca-tex-studio-helper-v3.gz.b64'
-
 // Self-contained Python 3 helper executed on the remote workspace host (e.g., Linux server)
 export const REMOTE_HELPER_PY = String.raw`#!/usr/bin/env python3
 import base64
@@ -772,6 +769,8 @@ export async function findRemoteEnvironment(workspaceId: string, run: CliRunner 
 
 export class RemoteWorkspaceBridge {
   private readonly orca: OrcaWorkerApi
+  private readonly helperPath = '/tmp/orca-tex-studio-helper-' + crypto.randomBytes(12).toString('hex') + '.py'
+  private readonly helperB64Path = this.helperPath + '.gz.b64'
   private terminalByWorkspace = new Map<string, string>()
   private queue: Promise<unknown> = Promise.resolve()
   private cliTerminals = new Map<string, string>()
@@ -794,8 +793,12 @@ export class RemoteWorkspaceBridge {
       if (params.enter) args.push('--enter')
     }
     const result = await this.runCli(args)
-    if (!result.ok) throw new Error(result.error?.message || 'Orca CLI ' + method + ' failed')
-    if (method === 'terminal.read') return { lines: result.result?.terminal?.tail || [] }
+    if (!result.ok) {
+      throw new Error('Orca CLI ' + method + ' (' + params.terminalId + '): ' + (result.error?.message || 'failed'))
+    }
+    if (method === 'terminal.read') {
+      return { lines: result.result?.terminal?.tail || [], status: result.result?.terminal?.status }
+    }
     return result.result
   }
 
@@ -803,7 +806,8 @@ export class RemoteWorkspaceBridge {
     const existing = this.terminalByWorkspace.get(workspaceId)
     if (existing) {
       try {
-        await this.terminalCall('terminal.read', { terminalId: existing, maxLines: 5 })
+        const state = await this.terminalCall('terminal.read', { terminalId: existing, maxLines: 5 })
+        if (state.status === 'exited') throw new Error('Remote helper terminal has exited')
         return existing
       } catch {
         this.terminalByWorkspace.delete(workspaceId)
@@ -863,7 +867,7 @@ export class RemoteWorkspaceBridge {
     const chunkChars = 1800
     await this.terminalCall('terminal.sendText', {
       terminalId,
-      text: `rm -f ${HELPER_B64_PATH} ${HELPER_PATH}`,
+      text: `rm -f ${this.helperB64Path} ${this.helperPath}`,
       enter: true
     })
     await sleep(80)
@@ -873,7 +877,7 @@ export class RemoteWorkspaceBridge {
       const stepTok = crypto.randomBytes(3).toString('hex')
       const stepOut = `TS_UP_${stepTok}_OK`
       const cmd = [
-        `cat <<'__TS_P__' >> ${HELPER_B64_PATH}`,
+        `cat <<'__TS_P__' >> ${this.helperB64Path}`,
         part,
         `__TS_P__`,
         `printf 'TS_UP_%s_OK\\n' '${stepTok}'`
@@ -903,7 +907,7 @@ export class RemoteWorkspaceBridge {
     const bootTok = crypto.randomBytes(4).toString('hex')
     const bootOut = `TS_BOOT_${bootTok}_OK`
     const decodeCmd = [
-      `python3 -c "import base64,gzip,pathlib; pathlib.Path('${HELPER_PATH}').write_bytes(gzip.decompress(base64.b64decode(''.join(pathlib.Path('${HELPER_B64_PATH}').read_text().split()))))" && rm -f ${HELPER_B64_PATH} && printf 'TS_BOOT_%s_OK\\n' '${bootTok}'`
+      `python3 -c "import base64,gzip,pathlib; pathlib.Path('${this.helperPath}').write_bytes(gzip.decompress(base64.b64decode(''.join(pathlib.Path('${this.helperB64Path}').read_text().split()))))" && rm -f ${this.helperB64Path} && printf 'TS_BOOT_%s_OK\\n' '${bootTok}'`
     ].join('\n')
 
     await this.terminalCall('terminal.sendText', {
@@ -941,7 +945,7 @@ export class RemoteWorkspaceBridge {
       if (rawB64.length <= 1800) {
         const reqB64 = wrapLines(rawB64, 72)
         cmd = [
-          `python3 ${HELPER_PATH} ${reqId} <<'__TS_REQ_${reqId}__'`,
+          `python3 ${this.helperPath} ${reqId} <<'__TS_REQ_${reqId}__'`,
           reqB64,
           `__TS_REQ_${reqId}__`
         ].join('\n')
@@ -975,7 +979,7 @@ export class RemoteWorkspaceBridge {
           }
           if (!ok) throw new Error(`Timed out staging remote payload for ${op}`)
         }
-        cmd = `python3 ${HELPER_PATH} ${reqId} < ${reqFile} && rm -f ${reqFile}`
+        cmd = `python3 ${this.helperPath} ${reqId} < ${reqFile} && rm -f ${reqFile}`
       }
 
       await this.terminalCall('terminal.sendText', {

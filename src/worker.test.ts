@@ -15,6 +15,13 @@ test('Orca CLI candidates omit an unset command on macOS and Linux', () => {
   assert.equal(orcaCliCandidates('darwin', '/custom/orca')[0], '/custom/orca')
 })
 
+test('remote bridges use separate helper files', () => {
+  const first = new RemoteWorkspaceBridge({} as any) as any
+  const second = new RemoteWorkspaceBridge({} as any) as any
+  assert.notEqual(first.helperPath, second.helperPath)
+  assert.notEqual(first.helperB64Path, second.helperB64Path)
+})
+
 test('paired environment selection rejects missing, ambiguous and unreachable workspaces', async () => {
   const workspaceId = 'repo::/remote/project'
   const run = (ids: string[], hits: string[], failing?: string) => async (args: string[]) => {
