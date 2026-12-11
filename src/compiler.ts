@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import * as crypto from 'node:crypto'
+import * as fsSync from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -33,6 +34,119 @@ const SKIP_DIRS = new Set([
 ])
 
 const activeBuilds = new Map<string, ChildProcess>()
+
+function listSubdirsMatching(baseDir: string, depth: number): string[] {
+  const found: string[] = []
+  try {
+    if (!fsSync.existsSync(baseDir)) return found
+    const entries = fsSync.readdirSync(baseDir, { withFileTypes: true })
+    for (const e of entries) {
+      if (!e.isDirectory()) continue
+      const full = path.join(baseDir, e.name)
+      if (depth <= 1) {
+        found.push(full)
+      } else {
+        found.push(...listSubdirsMatching(full, depth - 1))
+      }
+    }
+  } catch {
+    // ignore unreadable directories
+  }
+  return found
+}
+
+export function getCandidateBinDirs(customBinDir?: string): string[] {
+  const dirs: string[] = []
+  const seen = new Set<string>()
+  const add = (dir: string | undefined | null) => {
+    if (!dir) return
+    const trimmed = dir.trim()
+    if (!trimmed || seen.has(trimmed)) return
+    seen.add(trimmed)
+    dirs.push(trimmed)
+  }
+
+  if (customBinDir) add(customBinDir)
+
+  const envPath = process.env.PATH || ''
+  for (const seg of envPath.split(path.delimiter)) {
+    add(seg)
+  }
+
+  const home = process.env.HOME || os.homedir()
+  if (process.platform === 'win32') {
+    add(path.join(home, 'AppData', 'Local', 'Programs', 'MiKTeX', 'miktex', 'bin', 'x64'))
+    add('C:\\Program Files\\MiKTeX\\miktex\\bin\\x64')
+    for (const yearDir of listSubdirsMatching('C:\\texlive', 1)) {
+      add(path.join(yearDir, 'bin', 'windows'))
+      add(path.join(yearDir, 'bin', 'win32'))
+    }
+    for (const binDir of listSubdirsMatching(path.join(home, 'AppData', 'Roaming', 'TinyTeX', 'bin'), 1)) {
+      add(binDir)
+    }
+  } else {
+    // Standard Unix, macOS (MacTeX/Homebrew), Linux (TeX Live / TinyTeX) paths
+    if (process.platform === 'darwin') {
+      add('/Library/TeX/texbin')
+      add('/opt/homebrew/bin')
+      add('/opt/local/bin')
+    }
+    add('/usr/local/bin')
+    add('/usr/bin')
+    add('/bin')
+    add('/snap/bin')
+    add(path.join(home, '.local', 'bin'))
+
+    for (const tinyDir of listSubdirsMatching(path.join(home, '.TinyTeX', 'bin'), 1)) {
+      add(tinyDir)
+    }
+    for (const tlBase of ['/usr/local/texlive', '/opt/texlive', path.join(home, 'texlive')]) {
+      for (const yearDir of listSubdirsMatching(tlBase, 1)) {
+        for (const archDir of listSubdirsMatching(path.join(yearDir, 'bin'), 1)) {
+          add(archDir)
+        }
+      }
+    }
+  }
+
+  return dirs
+}
+
+export function resolveTexBinary(command: string, customBinDir?: string): {
+  resolved: string | null
+  searchPath: string
+} {
+  const dirs = getCandidateBinDirs(customBinDir)
+  const searchPath = dirs.join(path.delimiter)
+
+  // If caller passed an explicit path
+  if (command.includes(path.sep) || command.includes('/')) {
+    try {
+      fsSync.accessSync(command, process.platform === 'win32' ? fsSync.constants.F_OK : fsSync.constants.X_OK)
+      return { resolved: command, searchPath }
+    } catch {
+      return { resolved: null, searchPath }
+    }
+  }
+
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, command + ext)
+      try {
+        fsSync.accessSync(
+          candidate,
+          process.platform === 'win32' ? fsSync.constants.F_OK : fsSync.constants.X_OK
+        )
+        return { resolved: candidate, searchPath }
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  return { resolved: null, searchPath }
+}
 
 export async function discoverTexProjects(workspacePath: string, maxDepth = 4): Promise<TexProject[]> {
   const projectsByDir = new Map<string, { targets: Set<string>; files: Set<string> }>()
@@ -136,21 +250,50 @@ export function stripTexComments(text: string): string {
     .join('\n')
 }
 
-export function detectEngine(texSource: string, configuredEngine: string): string {
+export function detectEngine(texSource: string, configuredEngine: string, preambleExtra = ''): string {
   if (configuredEngine && configuredEngine !== 'auto') {
     return configuredEngine
   }
-  const firstLines = texSource.split(/\r?\n/).slice(0, 15).join('\n')
+  const firstLines = texSource.split(/\r?\n/).slice(0, 20).join('\n')
   const magic = firstLines.match(/^\s*%\s*!TEX\s+(?:TS-)?program\s*=\s*(\w+)/im)
   if (magic) {
     const prog = magic[1].toLowerCase()
     if (['pdflatex', 'lualatex', 'xelatex', 'latexmk'].includes(prog)) return prog
   }
-  const stripped = stripTexComments(texSource)
-  if (/\\usepackage(?:\[[^\]]*\])?\{(?:kotex|fontspec|luacode|unicode-math|xeCJK)\}/m.test(stripped)) {
+  const combined = stripTexComments(texSource + '\n' + preambleExtra)
+  if (
+    /\\usepackage(?:\[[^\]]*\])?\{(?:kotex|fontspec|luacode|unicode-math|xeCJK)\}/m.test(combined) ||
+    /\\set(?:main|sans|mono)(?:hangul)?font\b/m.test(combined)
+  ) {
+    return 'lualatex'
+  }
+  // Korean manuscripts without legacy CJKutf8 package require LuaLaTeX (or XeLaTeX)
+  if (/[\uAC00-\uD7A3]/.test(combined) && !/\\usepackage(?:\[[^\]]*\])?\{CJKutf8\}/m.test(combined)) {
     return 'lualatex'
   }
   return 'pdflatex'
+}
+
+async function readReferencedPreambles(workDir: string, texSource: string): Promise<string> {
+  const beforeDoc = texSource.split(/\\begin\{document\}/)[0] || texSource
+  const stripped = stripTexComments(beforeDoc)
+  const matches = stripped.matchAll(/\\(?:input|include)\{([^}]+)\}/g)
+  const chunks: string[] = []
+  for (const m of matches) {
+    const rawRef = m[1].trim()
+    if (!rawRef || rawRef.includes('..')) continue
+    const candidates = rawRef.endsWith('.tex') ? [rawRef] : [`${rawRef}.tex`, rawRef]
+    for (const rel of candidates) {
+      try {
+        const content = await fs.readFile(path.join(workDir, rel), 'utf8')
+        chunks.push(content.slice(0, 16_384))
+        break
+      } catch {
+        // try next
+      }
+    }
+  }
+  return chunks.join('\n')
 }
 
 export async function matchTexDocument(
@@ -271,8 +414,9 @@ function runProcess(
   command: string,
   args: string[],
   cwd: string,
-  timeoutMs = 120_000
+  options: { timeoutMs?: number; customBinDir?: string } = {}
 ): Promise<{ code: number; stdout: string; stderr: string; cancelled: boolean }> {
+  const { timeoutMs = 120_000, customBinDir } = options
   return new Promise((resolve) => {
     const prev = activeBuilds.get(buildKey)
     if (prev && !prev.killed) {
@@ -283,15 +427,28 @@ function runProcess(
       }
     }
 
+    const { resolved, searchPath } = resolveTexBinary(command, customBinDir)
+    if (!resolved) {
+      resolve({
+        code: 127,
+        stdout: '',
+        stderr: `Cannot find '${command}' executable on this Orca host (${process.platform}). Searched PATH: ${searchPath}. Install TeX Live / MacTeX or set "TeX binary directory" in TeX Studio settings.`,
+        cancelled: false
+      })
+      return
+    }
+
     const env = {
       ...process.env,
+      PATH: searchPath,
+      HOME: process.env.HOME || os.homedir(),
       max_print_line: '10000',
       TEXMFVAR: process.env.TEXMFVAR || '/tmp/texmf-var',
       TEXMFCACHE: process.env.TEXMFCACHE || '/tmp/texmf-cache',
       XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || '/tmp/cache'
     }
 
-    const child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(resolved, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
     activeBuilds.set(buildKey, child)
 
     let stdout = ''
@@ -434,10 +591,11 @@ export async function compileTexTarget(options: {
   projectDir: string
   target: string
   configuredEngine: string
+  customBinDir?: string
   overlay?: { relPath: string; content: string } | null
 }): Promise<CompileResult & { workDir: string }> {
   const started = Date.now()
-  const { projectDir, target, configuredEngine, overlay } = options
+  const { projectDir, target, configuredEngine, customBinDir, overlay } = options
   const isShadow = Boolean(overlay)
   const buildKey = `${projectDir}::${target}`
 
@@ -469,7 +627,8 @@ export async function compileTexTarget(options: {
     }
   }
 
-  const engine = detectEngine(texSource, configuredEngine)
+  const preambleExtra = await readReferencedPreambles(workDir, texSource)
+  const engine = detectEngine(texSource, configuredEngine, preambleExtra)
   const stem = getTargetStem(target)
   let combinedLog = ''
 
@@ -478,7 +637,8 @@ export async function compileTexTarget(options: {
       buildKey,
       'latexmk',
       ['-pdf', '-synctex=1', '-interaction=nonstopmode', '-file-line-error', target],
-      workDir
+      workDir,
+      { customBinDir }
     )
     combinedLog = `${res.stdout}\n${res.stderr}`
     return await finishCompile({
@@ -495,9 +655,9 @@ export async function compileTexTarget(options: {
   }
 
   const latexArgs = ['-synctex=1', '-interaction=nonstopmode', '-file-line-error', target]
-  const pass1 = await runProcess(buildKey, engine, latexArgs, workDir)
+  const pass1 = await runProcess(buildKey, engine, latexArgs, workDir, { customBinDir })
   combinedLog += pass1.stdout + '\n' + pass1.stderr
-  if (pass1.cancelled) {
+  if (pass1.cancelled || pass1.code === 127) {
     return await finishCompile({
       projectDir,
       workDir,
@@ -506,7 +666,7 @@ export async function compileTexTarget(options: {
       isShadow,
       started,
       exitCode: pass1.code,
-      cancelled: true,
+      cancelled: pass1.cancelled,
       combinedLog
     })
   }
@@ -535,7 +695,7 @@ export async function compileTexTarget(options: {
       bblExists = false
     }
     if (!bblExists || /Citation .* undefined/i.test(pass1.stdout)) {
-      const bibRes = await runProcess(buildKey, 'bibtex', [stem], workDir)
+      const bibRes = await runProcess(buildKey, 'bibtex', [stem], workDir, { customBinDir })
       combinedLog += '\n--- bibtex ---\n' + bibRes.stdout + '\n' + bibRes.stderr
       needRerun = true
     }
@@ -545,7 +705,7 @@ export async function compileTexTarget(options: {
   let finalCancelled = pass1.cancelled
 
   if (needRerun && !finalCancelled) {
-    const pass2 = await runProcess(buildKey, engine, latexArgs, workDir)
+    const pass2 = await runProcess(buildKey, engine, latexArgs, workDir, { customBinDir })
     combinedLog += '\n--- pass 2 ---\n' + pass2.stdout + '\n' + pass2.stderr
     finalCode = pass2.code
     finalCancelled = pass2.cancelled
@@ -553,7 +713,7 @@ export async function compileTexTarget(options: {
       !finalCancelled &&
       /Rerun to get cross-references right|Label\(s\) may have changed/i.test(pass2.stdout)
     ) {
-      const pass3 = await runProcess(buildKey, engine, latexArgs, workDir)
+      const pass3 = await runProcess(buildKey, engine, latexArgs, workDir, { customBinDir })
       combinedLog += '\n--- pass 3 ---\n' + pass3.stdout + '\n' + pass3.stderr
       finalCode = pass3.code
       finalCancelled = pass3.cancelled
@@ -623,9 +783,20 @@ async function finishCompile(params: {
   }
 }
 
-function runQuickCommand(command: string, args: string[], cwd: string): Promise<string> {
+function runQuickCommand(
+  command: string,
+  args: string[],
+  cwd: string,
+  customBinDir?: string
+): Promise<string> {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+    const { resolved, searchPath } = resolveTexBinary(command, customBinDir)
+    if (!resolved) {
+      resolve('')
+      return
+    }
+    const env = { ...process.env, PATH: searchPath, HOME: process.env.HOME || os.homedir() }
+    const child = spawn(resolved, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
     let out = ''
     const timer = setTimeout(() => {
       try {
@@ -656,14 +827,16 @@ export async function syncPdfToTex(options: {
   page: number
   xPt: number
   yPt: number
+  customBinDir?: string
 }): Promise<SyncEditResult> {
-  const { projectDir, workDir, target, page, xPt, yPt } = options
+  const { projectDir, workDir, target, page, xPt, yPt, customBinDir } = options
   const stem = getTargetStem(target)
   const pdfPath = path.join(workDir, `${stem}.pdf`)
   const out = await runQuickCommand(
     'synctex',
     ['edit', '-o', `${page}:${xPt.toFixed(2)}:${yPt.toFixed(2)}:${pdfPath}`],
-    workDir
+    workDir,
+    customBinDir
   )
   const inputMatch = out.match(/^Input:(.+)$/m)
   const lineMatch = out.match(/^Line:(\d+)$/m)
@@ -693,15 +866,17 @@ export async function syncTexToPdf(options: {
   relFile: string
   line: number
   column?: number
+  customBinDir?: string
 }): Promise<SyncViewResult> {
-  const { projectDir, workDir, target, relFile, line, column = 1 } = options
+  const { projectDir, workDir, target, relFile, line, column = 1, customBinDir } = options
   const stem = getTargetStem(target)
   const pdfPath = path.join(workDir, `${stem}.pdf`)
   const texPath = path.join(workDir, relFile)
   const out = await runQuickCommand(
     'synctex',
     ['view', '-i', `${line}:${column}:${texPath}`, '-o', pdfPath],
-    workDir
+    workDir,
+    customBinDir
   )
   const pageMatch = out.match(/^Page:(\d+)$/m)
   const xMatch = out.match(/^h:([\d.-]+)$/m)

@@ -2,15 +2,36 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { detectEngine, parseLatexDiagnostics } from './compiler'
+import { detectEngine, parseLatexDiagnostics, resolveTexBinary } from './compiler'
 import { formatNotesForAi, getNotesPaths, readNotes, writeNotes } from './texnote'
 import * as main from './worker'
 
-test('detectEngine chooses lualatex for kotex/fontspec and pdflatex by default', () => {
+test('detectEngine chooses lualatex for kotex/fontspec, included preambles, and Korean text', () => {
   assert.equal(detectEngine('\\documentclass{article}\n\\usepackage{kotex}\n', 'auto'), 'lualatex')
+  assert.equal(
+    detectEngine('\\documentclass{IEEEtran}\n\\input{preamble_ko}\n', 'auto', '\\usepackage{kotex}\n'),
+    'lualatex'
+  )
+  assert.equal(
+    detectEngine('\\documentclass{article}\n\\begin{document}\n한국어 테스트\n\\end{document}\n', 'auto'),
+    'lualatex'
+  )
   assert.equal(detectEngine('% !TEX program = xelatex\n\\documentclass{article}\n', 'auto'), 'xelatex')
   assert.equal(detectEngine('\\documentclass{article}\n\\usepackage{times}\n', 'auto'), 'pdflatex')
   assert.equal(detectEngine('\\documentclass{article}\n', 'lualatex'), 'lualatex')
+})
+
+test('resolveTexBinary finds pdflatex and lualatex even when process.env.PATH is empty', () => {
+  const prevPath = process.env.PATH
+  try {
+    process.env.PATH = ''
+    const pdf = resolveTexBinary('pdflatex')
+    const lua = resolveTexBinary('lualatex')
+    assert.ok(pdf.resolved && pdf.resolved.endsWith('pdflatex'))
+    assert.ok(lua.resolved && lua.resolved.endsWith('lualatex'))
+  } finally {
+    process.env.PATH = prevPath
+  }
 })
 
 test('parseLatexDiagnostics extracts file-line errors and warnings', () => {

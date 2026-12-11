@@ -76,6 +76,7 @@ function assertInside(rootDir: string, relPath: string): string {
 async function readPluginSettings(orca: OrcaWorkerApi): Promise<WorkspaceState['settings']> {
   const [
     engine,
+    texBinDir,
     autoCompileOnSave,
     livePreviewInEditor,
     compileDebounceMs,
@@ -84,6 +85,7 @@ async function readPluginSettings(orca: OrcaWorkerApi): Promise<WorkspaceState['
     defaultHighlightColor
   ] = await Promise.all([
     orca.settings.get<string>('engine'),
+    orca.settings.get<string>('texBinDir'),
     orca.settings.get<boolean>('autoCompileOnSave'),
     orca.settings.get<boolean>('livePreviewInEditor'),
     orca.settings.get<number>('compileDebounceMs'),
@@ -93,6 +95,7 @@ async function readPluginSettings(orca: OrcaWorkerApi): Promise<WorkspaceState['
   ])
   return {
     engine: engine || 'auto',
+    texBinDir: (texBinDir || '').trim(),
     autoCompileOnSave: autoCompileOnSave ?? true,
     livePreviewInEditor: livePreviewInEditor ?? true,
     compileDebounceMs:
@@ -375,6 +378,7 @@ async function runAndBroadcastCompile(
     projectDir,
     target,
     configuredEngine: chosenEngine,
+    customBinDir: settings.texBinDir || undefined,
     overlay: overlay ?? null
   })
 
@@ -679,13 +683,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { found: false, path: null, relPath: null, line: null, column: null }
     }
     const { workDir } = getWorkDirFor(projectDir, target)
+    const settings = await readPluginSettings(orca)
     return await syncPdfToTex({
       projectDir,
       workDir,
       target,
       page: Number(req.page),
       xPt: Number(req.xPt) || 0,
-      yPt: Number(req.yPt) || 0
+      yPt: Number(req.yPt) || 0,
+      customBinDir: settings.texBinDir || undefined
     })
   })
 
@@ -703,13 +709,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { found: false, page: null, x: null, y: null, w: null, h: null }
     }
     const { workDir } = getWorkDirFor(projectDir, target)
+    const settings = await readPluginSettings(orca)
     return await syncTexToPdf({
       projectDir,
       workDir,
       target,
       relFile: req.relFile,
       line: Number(req.line),
-      column: Number(req.column) || 1
+      column: Number(req.column) || 1,
+      customBinDir: settings.texBinDir || undefined
     })
   })
 

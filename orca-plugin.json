@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tex-studio",
   "name": "TeX Studio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Live LaTeX editing, compilation, PDF preview with SyncTeX, .texnote-compatible highlights & comments, and direct handoff to running AI CLI sessions (Codex, AGY, Claude).",
   "author": {
     "name": "crimama",
@@ -93,6 +93,14 @@
         "default": "auto",
         "enum": ["auto", "pdflatex", "lualatex", "xelatex", "latexmk"],
         "enumLabels": ["Auto-detect", "pdfLaTeX", "LuaLaTeX", "XeLaTeX", "latexmk"]
+      },
+      {
+        "key": "texBinDir",
+        "title": "TeX binary directory (optional)",
+        "description": "Custom directory containing pdflatex/lualatex/synctex (e.g. /Library/TeX/texbin). Leave empty for automatic lookup.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/usr/bin or /Library/TeX/texbin"
       },
       {
         "key": "autoCompileOnSave",

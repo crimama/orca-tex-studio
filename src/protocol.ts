@@ -115,6 +115,7 @@ export type WorkspaceState = {
   agents: LiveAgentSession[]
   settings: {
     engine: string
+    texBinDir: string
     autoCompileOnSave: boolean
     livePreviewInEditor: boolean
     compileDebounceMs: number
