@@ -2,6 +2,7 @@ import { PdfPreviewView } from './pdf-view.mjs'
 import { startTexDocumentSession } from './sync.ts'
 import { TexCodeEditor } from './tex-editor.mjs'
 import { formatSelectedNotes } from './notes-copy.mjs'
+import { createLatestTask } from './latest-task.mjs'
 
 const MODE = document.body.dataset.mode === 'editor' ? 'editor' : 'panel'
 const COLORS = ['yellow', 'green', 'blue', 'pink', 'orange']
@@ -1414,16 +1415,34 @@ async function selectProject(projectDir, target) {
   }
 }
 
+let liveCompileRevision = 0
+
 function scheduleLivePreviewCompile(nextText) {
   if (!state.livePreview || !state.projectDir || !state.target || !state.activeRelFile) return
   if (state.engine === 'script') return // build scripts run on saved files
   if (liveCompileTimer) clearTimeout(liveCompileTimer)
   const delay = state.workspace?.settings?.compileDebounceMs || 1200
+  const selection = {
+    revision: ++liveCompileRevision,
+    workspaceId: state.workspace?.workspaceId,
+    projectDir: state.projectDir,
+    target: state.target,
+    relFile: state.activeRelFile,
+    text: nextText
+  }
   liveCompileTimer = setTimeout(() => {
     liveCompileTimer = null
-    void triggerCompile({ shadow: true, overlayText: nextText })
+    submitLiveCompile(selection)
   }, delay)
 }
+
+const submitLiveCompile = createLatestTask(async (selection) => {
+  if (!state.livePreview || state.engine === 'script' ||
+      state.workspace?.workspaceId !== selection.workspaceId ||
+      selection.revision !== liveCompileRevision || state.projectDir !== selection.projectDir ||
+      state.target !== selection.target || state.activeRelFile !== selection.relFile) return
+  await triggerCompile({ shadow: true, overlayText: selection.text })
+})
 
 async function triggerCompile({ shadow = false, overlayText = null } = {}) {
   if (!state.projectDir || !state.target) {

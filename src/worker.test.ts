@@ -590,12 +590,14 @@ test('worker remote mode boots over bash PTY, matches exact main_ko.tex, compile
       assert.ok(comp.pdfSize > 500)
 
       // Stream PDF bytes back over the remote terminal bridge
+      const callsAfterCompile = worker.host.callsOf('terminal.sendText').length
       const meta = (await worker.request('pdf.meta', {
         projectDir: projB,
         target: 'main_ko.tex'
       })) as { exists: boolean; totalChunks: number }
       assert.equal(meta.exists, true)
       assert.ok(meta.totalChunks >= 1)
+      assert.equal(worker.host.callsOf('terminal.sendText').length, callsAfterCompile)
 
       const chunk0 = (await worker.request('pdf.chunk', {
         projectDir: projB,

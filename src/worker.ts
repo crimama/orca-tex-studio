@@ -84,6 +84,7 @@ type CachedDocMatch = {
 
 const pdfBytesCache = new Map<string, CachedPdfEntry>()
 const pendingPdfAssembly = new Map<string, PendingPdfAssembly>()
+const compiledPdfMeta = new Map<string, { meta: PdfMeta; ts: number }>()
 const notesCache = new Map<string, CachedNotesEntry>()
 const treeCache = new Map<string, { tree: TexDocNode; ts: number }>()
 const docMatchCache = new Map<string, CachedDocMatch>()
@@ -751,6 +752,10 @@ async function runAndBroadcastCompile(
   const { projectDir, target, engineOverride, overlay } = params
   const settings = await readPluginSettings(orca)
   const chosenEngine = engineOverride || settings.engine || 'auto'
+  const key = makeKey(projectDir, target)
+  const workspaceId = activeWorkspaceId
+  const bridge = isRemoteReady() ? remoteBridge : null
+  compiledPdfMeta.delete(key)
 
   orca.panels.post('compile.started', {
     projectDir,
@@ -761,9 +766,9 @@ async function runAndBroadcastCompile(
   await updateStatusBar(orca, `TeX ⟳ ${target}`, 'accent', `Compiling ${target}...`)
 
   let result: CompileResult & { workDir: string }
-  if (isRemoteReady()) {
-    result = await remoteBridge!.call<CompileResult & { workDir: string }>(
-      activeWorkspaceId!,
+  if (bridge && workspaceId) {
+    result = await bridge.call<CompileResult & { workDir: string }>(
+      workspaceId,
       'compile',
       {
         projectDir,
@@ -785,15 +790,31 @@ async function runAndBroadcastCompile(
   }
 
   if (result.hasPdf) {
-    const key = makeKey(projectDir, target)
     latestWorkDirByKey.set(key, {
       workDir: result.workDir,
       isShadow: result.isShadow
     })
     pdfBytesCache.delete(key)
     pendingPdfAssembly.delete(key)
+    if (bridge && result.pdfHash) {
+      compiledPdfMeta.set(key, {
+        meta: {
+          exists: true,
+          projectDir,
+          target,
+          pdfPath: result.pdfPath,
+          size: result.pdfSize,
+          mtimeMs: result.pdfMtimeMs,
+          hash: result.pdfHash,
+          chunkSize: REMOTE_PDF_CHUNK_SIZE,
+          totalChunks: Math.ceil(result.pdfSize / REMOTE_PDF_CHUNK_SIZE),
+          isShadow: result.isShadow
+        },
+        ts: Date.now()
+      })
+    }
   }
-  treeCache.delete(makeKey(projectDir, target))
+  treeCache.delete(key)
 
   const { workDir: _ignoredWorkDir, ...publicResult } = result
   if (result.ok) {
@@ -908,6 +929,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       notesCache.clear()
       pdfBytesCache.clear()
       pendingPdfAssembly.clear()
+      compiledPdfMeta.clear()
     }
     return await buildWorkspaceState(orca, { fastAgents: Boolean(req.fast) })
   })
@@ -1335,12 +1357,16 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const { workDir, isShadow } = getWorkDirFor(projectDir, target)
     if (isRemoteReady()) {
-      const meta = await remoteBridge!.call<PdfMeta>(activeWorkspaceId!, 'pdfMeta', {
-        projectDir,
-        workDir,
-        target,
-        chunkSize: REMOTE_PDF_CHUNK_SIZE
-      })
+      const recent = compiledPdfMeta.get(key)
+      compiledPdfMeta.delete(key)
+      const meta = recent && Date.now() - recent.ts < 8_000
+        ? recent.meta
+        : await remoteBridge!.call<PdfMeta>(activeWorkspaceId!, 'pdfMeta', {
+          projectDir,
+          workDir,
+          target,
+          chunkSize: REMOTE_PDF_CHUNK_SIZE
+        })
       if (meta.exists && meta.hash && cached && cached.hash === meta.hash) {
         cached.checkedAt = Date.now()
         return {
@@ -1958,6 +1984,7 @@ export async function deactivate(): Promise<void> {
   latestWorkDirByKey.clear()
   pdfBytesCache.clear()
   pendingPdfAssembly.clear()
+  compiledPdfMeta.clear()
   notesCache.clear()
   treeCache.clear()
   docMatchCache.clear()
