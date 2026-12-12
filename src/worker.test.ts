@@ -22,6 +22,43 @@ test('remote bridges use separate helper files', () => {
   assert.notEqual(first.helperB64Path, second.helperB64Path)
 })
 
+test('remote terminal retries only the original request and checks acceptance', async () => {
+  const requestId = 'ad9beb5b-fd63-4c79-aee7-7e9376294725'
+  const original = ['terminal', 'send', '--environment', 'paired', '--terminal', 'term-1', '--text', 'echo hello', '--enter']
+  const calls: string[][] = []
+  const bridge = new RemoteWorkspaceBridge({} as any, async (args) => {
+    calls.push(args)
+    if (calls.length === 1) {
+      return { ok: false, error: { code: 'terminal_not_writable', message: `Terminal prompt request ID: ${requestId}` } }
+    }
+    return { ok: true, result: { send: { accepted: true } } }
+  }) as any
+  bridge.cliTerminals.set('term-1', 'paired')
+  await bridge.terminalCall('terminal.sendText', { terminalId: 'term-1', text: 'echo hello', enter: true })
+  assert.deepEqual(calls, [original, [...original, '--retry-request', requestId, '--wait-submit', '5']])
+
+  const failures = [
+    { ok: false, error: { code: 'terminal_not_writable', message: 'no request ID' } },
+    { ok: false, error: { code: 'other', message: `Terminal prompt request ID: ${requestId}` } },
+    { ok: true, result: { send: { accepted: false } } }
+  ]
+  for (const failure of failures) {
+    let count = 0
+    const failedBridge = new RemoteWorkspaceBridge({} as any, async () => { count++; return failure }) as any
+    failedBridge.cliTerminals.set('term-1', 'paired')
+    await assert.rejects(() => failedBridge.terminalCall('terminal.sendText', { terminalId: 'term-1', text: 'x' }))
+    assert.equal(count, 1)
+  }
+  let count = 0
+  const stuckBridge = new RemoteWorkspaceBridge({} as any, async () => {
+    count++
+    return { ok: false, error: { code: 'terminal_not_writable', message: `Terminal prompt request ID: ${requestId}` } }
+  }) as any
+  stuckBridge.cliTerminals.set('term-1', 'paired')
+  await assert.rejects(() => stuckBridge.terminalCall('terminal.sendText', { terminalId: 'term-1', text: 'x' }), new RegExp(requestId))
+  assert.equal(count, 4)
+})
+
 test('paired environment selection rejects missing, ambiguous and unreachable workspaces', async () => {
   const workspaceId = 'repo::/remote/project'
   const run = (ids: string[], hits: string[], failing?: string) => async (args: string[]) => {
@@ -308,6 +345,13 @@ test('worker discovers TeX project, compiles PDF, serves chunks, and sends notes
         source: { path: 'sec/intro.tex', line: 12 }
       })) as { note: { source: { path: string; line: number } } }
       assert.deepEqual(updated.note.source, { path: 'sec/intro.tex', line: 12 })
+      await worker.request('notes.update', {
+        projectDir: tmpDir, target: 'main.tex', id: added.note.id, status: 'resolved'
+      })
+      assert.equal((await readNotes(tmpDir, 'main.tex'))[0].status, 'resolved')
+      await assert.rejects(() => worker.request('notes.update', {
+        projectDir: tmpDir, target: 'main.tex', id: 'missing', status: 'resolved'
+      }), /Note was not found/)
 
       // Send comment to running Codex terminal
       const sent = (await worker.request('ai.sendNotes', {

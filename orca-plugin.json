@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tex-studio",
   "name": "TeX Studio",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Live LaTeX editing, compilation, PDF preview with SyncTeX, .texnote-compatible highlights & comments, and copying selected comments with their source context.",
   "author": {
     "name": "crimama",

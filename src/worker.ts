@@ -359,11 +359,15 @@ async function readNotesAny(
       mdPath: res.mdPath || getNotesPaths(projectDir, target).mdPath,
       ts: Date.now()
     }
+    const latest = notesCache.get(key)
+    if (latest && latest !== cached) return { notes: latest.notes, relMdPath: latest.relMdPath, mdPath: latest.mdPath }
     notesCache.set(key, entry)
     return { notes: entry.notes, relMdPath: entry.relMdPath, mdPath: entry.mdPath }
   }
   const notes = await readNotes(projectDir, target)
   const paths = getNotesPaths(projectDir, target)
+  const latest = notesCache.get(key)
+  if (latest && latest !== cached) return { notes: latest.notes, relMdPath: latest.relMdPath, mdPath: latest.mdPath }
   notesCache.set(key, { notes, relMdPath: paths.relMdPath, mdPath: paths.mdPath, ts: Date.now() })
   return { notes, relMdPath: paths.relMdPath, mdPath: paths.mdPath }
 }
@@ -1687,10 +1691,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         'notesUpdate',
         { projectDir, target, id: req.id, patch }
       )
+      if (!res.note) throw new Error('Note was not found')
       const cached = notesCache.get(key)
       let nextNotes: TexNote[]
       if (cached) {
-        nextNotes = cached.notes.map((n) => (n.id === req.id ? { ...n, ...patch } as TexNote : n))
+        nextNotes = cached.notes.some((n) => n.id === req.id)
+          ? cached.notes.map((n) => (n.id === req.id ? res.note! : n))
+          : [...cached.notes, res.note]
       } else {
         nextNotes = (await readNotesAny(projectDir, target, { force: true })).notes
       }
@@ -1705,6 +1712,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       updatedNote = { ...n, ...patch } as TexNote
       return updatedNote
     })
+    if (!updatedNote) throw new Error('Note was not found')
     const written = await writeNotesAny(projectDir, target, nextNotes)
     orca.panels.post('notes.changed', { projectDir, target, notes: nextNotes })
     return { note: updatedNote, notes: nextNotes, relMdPath: written.relMdPath }

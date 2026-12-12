@@ -3,6 +3,7 @@ import { startTexDocumentSession } from './sync.ts'
 import { TexCodeEditor } from './tex-editor.mjs'
 import { formatSelectedNotes } from './notes-copy.mjs'
 import { createLatestTask } from './latest-task.mjs'
+import { mergePendingNoteUpdates } from './pending-note-updates.mjs'
 
 const MODE = document.body.dataset.mode === 'editor' ? 'editor' : 'panel'
 const COLORS = ['yellow', 'green', 'blue', 'pink', 'orange']
@@ -1100,6 +1101,9 @@ function renderNotesUI() {
     const toggleBtn = document.createElement('button')
     toggleBtn.className = 'ts-btn sm'
     toggleBtn.textContent = note.status === 'resolved' ? 'Reopen' : 'Resolve'
+    toggleBtn.disabled = pendingNotes.has(note.id) || pendingNoteUpdates.some(
+      (update) => update.projectDir === state.projectDir && update.target === state.target && update.id === note.id && 'status' in update.patch
+    )
     toggleBtn.addEventListener('click', (e) => {
       e.stopPropagation()
       void updateNote(note.id, { status: note.status === 'resolved' ? 'open' : 'resolved' })
@@ -1246,12 +1250,16 @@ function closeSelectionPopover() {
 
 const pendingNotes = new Map()
 const pendingSources = new Set()
+const pendingNoteUpdates = []
+const noteUpdateQueues = new Map()
+let notesChangeVersion = 0
 
 function mergePendingNotes(notes, projectDir, target) {
   const ids = new Set(notes.map((note) => note.id))
-  return [...notes, ...Array.from(pendingNotes.values())
+  const withPendingNotes = [...notes, ...Array.from(pendingNotes.values())
     .filter((item) => item.projectDir === projectDir && item.target === target && !ids.has(item.note.id))
     .map((item) => item.note)]
+  return mergePendingNoteUpdates(withPendingNotes, pendingNoteUpdates, projectDir, target)
 }
 
 async function commitSelectionNote({ highlightOnly }) {
@@ -1282,6 +1290,7 @@ async function commitSelectionNote({ highlightOnly }) {
   }
 
   pendingNotes.set(optimisticId, { projectDir, target, note: optimisticNote })
+  notesChangeVersion++
   if (!source && sel.sourcePromise) pendingSources.add(optimisticId)
 
   // Instant optimistic UI: close popover and paint highlight + card in 0ms
@@ -1592,6 +1601,7 @@ async function loadNotes({ force = false } = {}) {
   if (!state.projectDir || !state.target) return
   const projectDir = state.projectDir
   const target = state.target
+  const version = notesChangeVersion
   try {
     const res = await orca.plugin.request(
       'notes.list',
@@ -1602,7 +1612,7 @@ async function loadNotes({ force = false } = {}) {
       },
       { timeoutMs: 120_000 }
     )
-    if (state.projectDir !== projectDir || state.target !== target) return
+    if (state.projectDir !== projectDir || state.target !== target || notesChangeVersion !== version) return
     state.notes = mergePendingNotes(res.notes || [], projectDir, target)
     state.relMdPath = res.relMdPath || '.texnote/notes.md'
     pdfView.setNotes(state.notes, state.selectedNoteId)
@@ -1613,33 +1623,57 @@ async function loadNotes({ force = false } = {}) {
 }
 
 async function updateNote(id, patch) {
-  const prevNotes = state.notes
+  const projectDir = state.projectDir
+  const target = state.target
+  const workspaceId = state.workspace?.workspaceId
+  const previous = state.notes.find((note) => note.id === id)
+  if (!projectDir || !target || !previous) return
+  const update = { projectDir, target, id, patch }
+  pendingNoteUpdates.push(update)
+  notesChangeVersion++
+  const key = JSON.stringify([workspaceId, projectDir, target, id])
+  const preceding = noteUpdateQueues.get(key) || Promise.resolve()
   state.notes = state.notes.map((n) => (n.id === id ? { ...n, ...patch } : n))
   pdfView.setNotes(state.notes, state.selectedNoteId)
   renderNotesUI()
+  const request = preceding.then(() => orca.plugin.request(
+    'notes.update',
+    { projectDir, target, id, ...patch },
+    { timeoutMs: 120_000 }
+  ))
+  const settled = request.catch(() => {})
+  noteUpdateQueues.set(key, settled)
   try {
-    const res = await orca.plugin.request(
-      'notes.update',
-      {
-        projectDir: state.projectDir,
-        target: state.target,
-        id,
-        ...patch
-      },
-      { timeoutMs: 120_000 }
-    )
-    state.notes = res.notes || state.notes
-    pdfView.setNotes(state.notes, state.selectedNoteId)
-    renderNotesUI()
+    const res = await request
+    pendingNoteUpdates.splice(pendingNoteUpdates.indexOf(update), 1)
+    if (state.workspace?.workspaceId === workspaceId && state.projectDir === projectDir && state.target === target) {
+      state.notes = mergePendingNotes(res.notes || state.notes, projectDir, target)
+      pdfView.setNotes(state.notes, state.selectedNoteId)
+      renderNotesUI()
+    }
   } catch (err) {
-    state.notes = prevNotes
-    pdfView.setNotes(state.notes, state.selectedNoteId)
-    renderNotesUI()
+    pendingNoteUpdates.splice(pendingNoteUpdates.indexOf(update), 1)
+    if (state.workspace?.workspaceId === workspaceId && state.projectDir === projectDir && state.target === target) {
+      state.notes = state.notes.map((note) => {
+        if (note.id !== id) return note
+        const restored = { ...note }
+        for (const field of Object.keys(patch)) {
+          if (restored[field] === patch[field]) restored[field] = previous[field]
+        }
+        return restored
+      })
+      state.notes = mergePendingNotes(state.notes, projectDir, target)
+      pdfView.setNotes(state.notes, state.selectedNoteId)
+      renderNotesUI()
+    }
     showToast(`Failed to update note: ${err.message || err}`, 3500)
+  } finally {
+    if (noteUpdateQueues.get(key) === settled) noteUpdateQueues.delete(key)
   }
 }
 
 async function deleteNote(id) {
+  notesChangeVersion++
   const prevNotes = state.notes
   state.checkedNoteIds.delete(id)
   if (state.selectedNoteId === id) state.selectedNoteId = null
@@ -1656,7 +1690,7 @@ async function deleteNote(id) {
       },
       { timeoutMs: 120_000 }
     )
-    state.notes = res.notes || state.notes
+    state.notes = mergePendingNotes(res.notes || state.notes, state.projectDir, state.target)
     pdfView.setNotes(state.notes, state.selectedNoteId)
     renderNotesUI()
   } catch (err) {
@@ -1844,6 +1878,7 @@ async function boot() {
   })
   orca.plugin.on('notes.changed', (ev) => {
     if (ev.projectDir === state.projectDir && ev.target === state.target) {
+      notesChangeVersion++
       state.notes = mergePendingNotes(ev.notes || [], ev.projectDir, ev.target)
       pdfView.setNotes(state.notes, state.selectedNoteId)
       renderNotesUI()

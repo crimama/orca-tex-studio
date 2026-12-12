@@ -1032,9 +1032,26 @@ export class RemoteWorkspaceBridge {
       args.push('--text', params.text)
       if (params.enter) args.push('--enter')
     }
-    const result = await this.runCli(args)
+    let result = await this.runCli(args)
+    if (method === 'terminal.sendText' && !result.ok) {
+      const message = result.error?.message || ''
+      const requestId = /Terminal prompt request ID:\s*([a-f0-9-]+)/i.exec(message)?.[1]
+      if (requestId && (result.error?.code === 'terminal_not_writable' || /terminal_not_writable/i.test(message))) {
+        for (let attempt = 0; attempt < 3 && !result.ok; attempt++) {
+          result = await this.runCli([...args, '--retry-request', requestId, '--wait-submit', '5'])
+          if (!result.ok && result.error?.code !== 'terminal_not_writable' &&
+              !/terminal_not_writable/i.test(result.error?.message || '')) break
+        }
+        if (!result.ok && !result.error?.message?.includes(requestId)) {
+          result.error = { ...result.error, message: (result.error?.message || message) + ' (request ID: ' + requestId + ')' }
+        }
+      }
+    }
     if (!result.ok) {
       throw new Error('Orca CLI ' + method + ' (' + params.terminalId + '): ' + (result.error?.message || 'failed'))
+    }
+    if (method === 'terminal.sendText' && result.result?.send?.accepted === false) {
+      throw new Error('Orca CLI terminal.sendText (' + params.terminalId + '): input was not accepted')
     }
     if (method === 'terminal.read') {
       const terminal = result.result?.terminal
