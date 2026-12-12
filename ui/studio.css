@@ -670,10 +670,6 @@ body {
 .hl-rect.kind-box.color-pink { border-color: var(--hl-pink-solid); }
 .hl-rect.kind-box.color-orange { border-color: var(--hl-orange-solid); }
 
-.hl-rect.resolved {
-  opacity: 0.35;
-}
-
 .hl-rect.selected {
   outline: 2px solid var(--ts-primary);
   z-index: 4;

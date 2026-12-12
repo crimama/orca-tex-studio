@@ -443,6 +443,8 @@ export class PdfPreviewView {
     annotLayer.innerHTML = ''
 
     for (const note of this.notes) {
+      if (note.status === 'resolved') continue
+
       const groups =
         Array.isArray(note.highlights) && note.highlights.length > 0
           ? note.highlights.filter((h) => Number(h.page) === pageNum)
@@ -452,7 +454,6 @@ export class PdfPreviewView {
 
       const color = note.color || 'yellow'
       const isSelected = note.id === this.selectedNoteId
-      const isResolved = note.status === 'resolved'
       const isBox = note.kind === 'box'
 
       for (const grp of groups) {
@@ -462,7 +463,6 @@ export class PdfPreviewView {
             'hl-rect',
             `color-${color}`,
             isBox ? 'kind-box' : '',
-            isResolved ? 'resolved' : '',
             isSelected ? 'selected' : ''
           ]
             .filter(Boolean)
